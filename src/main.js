@@ -7,6 +7,7 @@ const {
   Setting,
   Notice,
   TFile,
+  MarkdownView,
   requestUrl,
   normalizePath,
   setIcon
@@ -15,7 +16,22 @@ const core = require("../core.js");
 
 const VIEW_TYPE = "voice-inbox-view";
 const LIST_VIEW_TYPE = "voice-inbox-list-view";
-const AUDIO_EXTENSIONS = new Set(["mp3", "m4a", "wav", "webm", "ogg", "oga", "flac", "aac", "mp4", "mov"]);
+const AUDIO_EXTENSIONS = new Set([
+  "mp3",
+  "m4a",
+  "wav",
+  "webm",
+  "ogg",
+  "oga",
+  "flac",
+  "aac",
+  "mp4",
+  "mov",
+  "m4v",
+  "mkv",
+  "avi",
+  "wmv"
+]);
 const MIME_BY_EXTENSION = {
   mp3: "audio/mpeg",
   m4a: "audio/mp4",
@@ -26,8 +42,15 @@ const MIME_BY_EXTENSION = {
   flac: "audio/flac",
   aac: "audio/aac",
   mp4: "audio/mp4",
-  mov: "audio/quicktime"
+  mov: "audio/quicktime",
+  m4v: "video/mp4",
+  mkv: "video/x-matroska",
+  avi: "video/x-msvideo",
+  wmv: "video/x-ms-wmv"
 };
+
+const SYSTEM_AUDIO_DEVICE_PATTERN =
+  /BlackHole|Loopback Audio|Soundflower|SoundWire|VB-Audio|CABLE Output|VoiceMeeter|Stereo Mix|立体声混音|虚拟声卡|Virtual\s*(?:Audio|Sound)/i;
 
 const PROVIDER_FIELD_META = {
   baseUrl: {
@@ -240,6 +263,7 @@ const POLISH_SYSTEM_PROMPT = [
   "请整理用户提供的原始转写文本：修正标点和断句，删除明显口头禅、重复和无效停顿，按语义合理分段。",
   "必须保留原意、事实、数字、时间、人名、机构名和说话顺序；不得总结成纪要，不得补充原文没有的信息。",
   "润色时同时区分说话人：根据上下文和对话轮次推断不同发言人，用「说话人 1：」「说话人 2：」这样的标签标注，每段发言另起一行。同一说话人保持编号稳定。",
+  "如果输入中包含“话者识别”时间轴结果，必须沿用其中的说话人编号，不要重新猜测或改动对应关系。",
   "如果原文已经带有说话人标签，请沿用原有标签；无法判断时按原有顺序整理，不要臆造发言人。",
   "保持原文语言。只输出整理后的正文，不要添加解释、标题或代码围栏。"
 ].join("\n");
@@ -260,12 +284,18 @@ const MEETING_SUMMARY_SYSTEM_PROMPT = [
   "## 结论与决定",
   "## 待办事项",
   "## 风险与待确认",
-  "待办事项优先使用 Markdown 表格，列包括：负责人、事项、截止时间、依据。原文未明确的字段写“未明确”。",
+  "待办事项必须使用 Markdown 复选框列表，每项以“- [ ] ”开头；负责人、截止时间或依据可写在事项后的括号中，原文未明确时不要臆造。",
   "保持原文语言。只输出最终 Markdown 正文，不要添加解释或代码围栏。"
 ].join("\n");
 
 function clamp(value, minimum, maximum) {
   return Math.max(minimum, Math.min(maximum, value));
+}
+
+function recordingSourceLabel(source) {
+  if (source === "system") return "系统声音";
+  if (source === "mixed") return "麦克风 + 系统声音";
+  return "麦克风";
 }
 
 function extensionOf(path) {
@@ -552,6 +582,113 @@ function encodeMonoWav16k(audioBuffer, startSeconds, endSeconds, targetRate = 16
   return buffer;
 }
 
+function sampleMonoAtRate(audioBuffer, startSeconds, durationSeconds, targetRate = 8000) {
+  const length = Math.max(1, Math.round(durationSeconds * targetRate));
+  const samples = new Float32Array(length);
+  const channelCount = Math.max(1, audioBuffer.numberOfChannels);
+  const channels = [];
+  for (let channel = 0; channel < channelCount; channel += 1) {
+    channels.push(audioBuffer.getChannelData(channel));
+  }
+  for (let index = 0; index < length; index += 1) {
+    const position = (startSeconds + index / targetRate) * audioBuffer.sampleRate;
+    const left = Math.max(0, Math.min(audioBuffer.length - 1, Math.floor(position)));
+    const right = Math.max(0, Math.min(audioBuffer.length - 1, left + 1));
+    const fraction = position - Math.floor(position);
+    let value = 0;
+    for (const channel of channels) {
+      value += channel[left] * (1 - fraction) + channel[right] * fraction;
+    }
+    samples[index] = value / channelCount;
+  }
+  return samples;
+}
+
+function rootMeanSquare(samples) {
+  let sum = 0;
+  for (let index = 0; index < samples.length; index += 1) {
+    sum += samples[index] * samples[index];
+  }
+  return Math.sqrt(sum / Math.max(1, samples.length));
+}
+
+function speakerFrameFeatures(samples, sampleRate = 8000) {
+  const length = Math.min(1024, samples.length);
+  const start = Math.max(0, Math.floor((samples.length - length) / 2));
+  const window = samples.subarray(start, start + length);
+  let zeroCrossings = 0;
+  for (let index = 1; index < window.length; index += 1) {
+    if ((window[index - 1] < 0 && window[index] >= 0) || (window[index - 1] >= 0 && window[index] < 0)) {
+      zeroCrossings += 1;
+    }
+  }
+  const frequencies = [110, 220, 440, 880, 1500, 2300, 3200, 3900];
+  const energies = frequencies.map((frequency) => {
+    const coefficient = 2 * Math.cos((2 * Math.PI * frequency) / sampleRate);
+    let previous = 0;
+    let previousTwo = 0;
+    for (let index = 0; index < window.length; index += 1) {
+      const current = window[index] + coefficient * previous - previousTwo;
+      previousTwo = previous;
+      previous = current;
+    }
+    return Math.max(1e-12, previousTwo * previousTwo + previous * previous - coefficient * previous * previousTwo);
+  });
+  const total = energies.reduce((sum, value) => sum + value, 0) || 1;
+  const spectral = energies.map((value) => Math.log10(1e-6 + value / total));
+  let pitch = 0;
+  let pitchConfidence = 0;
+  const minimumLag = Math.floor(sampleRate / 420);
+  const maximumLag = Math.min(Math.floor(sampleRate / 65), Math.floor(window.length / 2));
+  const energy = window.reduce((sum, value) => sum + value * value, 0) || 1;
+  for (let lag = minimumLag; lag <= maximumLag; lag += 1) {
+    let correlation = 0;
+    for (let index = 0; index + lag < window.length; index += 1) {
+      correlation += window[index] * window[index + lag];
+    }
+    const normalized = correlation / energy;
+    if (normalized > pitchConfidence) {
+      pitchConfidence = normalized;
+      pitch = sampleRate / lag;
+    }
+  }
+  return [
+    Math.log10(Math.max(1e-8, rootMeanSquare(window))),
+    zeroCrossings / Math.max(1, window.length),
+    ...spectral,
+    pitch / 420,
+    Math.max(0, pitchConfidence)
+  ];
+}
+
+function extractSpeakerFrames(audioBuffer) {
+  const duration = Number(audioBuffer?.duration) || 0;
+  if (!(duration > 1.2)) return [];
+  const frameSeconds = Math.max(2.4, duration / 1800);
+  const hopSeconds = Math.max(1.8, frameSeconds * 0.75);
+  const frames = [];
+  for (let start = 0; start < duration; start += hopSeconds) {
+    const end = Math.min(duration, start + frameSeconds);
+    if (end - start < 0.8) break;
+    const samples = sampleMonoAtRate(audioBuffer, start, end - start);
+    frames.push({ start, end, rms: rootMeanSquare(samples) });
+  }
+  const maximum = Math.max(0, ...frames.map((frame) => frame.rms));
+  if (maximum < 0.002) return [];
+  const threshold = Math.max(0.006, maximum * 0.08);
+  const speechFrames = [];
+  for (const frame of frames) {
+    if (frame.rms < threshold) continue;
+    const samples = sampleMonoAtRate(audioBuffer, frame.start, frame.end - frame.start);
+    speechFrames.push({
+      start: frame.start,
+      end: frame.end,
+      features: speakerFrameFeatures(samples)
+    });
+  }
+  return speechFrames;
+}
+
 function createButton(label, onClick, options = {}) {
   const button = document.createElement("button");
   button.type = "button";
@@ -601,6 +738,11 @@ class VoiceInboxPlugin extends Plugin {
     this.settings = core.migrateSettings(saved);
     this.settings.audioFolder = core.normalizeFolder(this.settings.audioFolder) || core.DEFAULT_SETTINGS.audioFolder;
     this.settings.noteFolder = core.normalizeFolder(this.settings.noteFolder) || core.DEFAULT_SETTINGS.noteFolder;
+    this.settings.todoNotePath =
+      core.normalizeFolder(this.settings.todoNotePath) || core.DEFAULT_SETTINGS.todoNotePath;
+    this.settings.glossaryFilePath =
+      core.normalizeFolder(this.settings.glossaryFilePath) ||
+      core.DEFAULT_SETTINGS.glossaryFilePath;
     this.settings.segmentSeconds = clamp(Number(this.settings.segmentSeconds) || 270, 60, 900);
     this.settings.overlapSeconds = clamp(Number(this.settings.overlapSeconds) || 0, 0, 15);
     this.settings.recordingBitrate = clamp(Number(this.settings.recordingBitrate) || 128000, 48000, 320000);
@@ -640,12 +782,24 @@ class VoiceInboxPlugin extends Plugin {
       item.summaryStatus = item.summaryStatus || "idle";
       item.summaryError = item.summaryError || "";
       if (item.summaryOwner === undefined) item.summaryOwner = true;
+      item.speakerTranscript =
+        typeof item.speakerTranscript === "string" ? item.speakerTranscript : "";
+      item.speakerSegments = Array.isArray(item.speakerSegments) ? item.speakerSegments : [];
+      item.speakerStatus = item.speakerStatus || "idle";
+      item.speakerError = item.speakerError || "";
+      item.speakerCount = Number(item.speakerCount) || 0;
+      item.todos = core.normalizeTodoItems(item.todos);
+      item.source = String(item.source || "microphone");
+      item.originalSourceUrl = String(item.originalSourceUrl || "");
       delete item.speakerText;
-      delete item.speakerStatus;
-      delete item.speakerError;
       item.titleStatus = item.titleStatus || "idle";
       item.titleError = item.titleError || "";
-      for (const statusKey of ["polishStatus", "summaryStatus", "titleStatus"]) {
+      for (const statusKey of [
+        "polishStatus",
+        "summaryStatus",
+        "titleStatus",
+        "speakerStatus"
+      ]) {
         if (item[statusKey] === "processing") item[statusKey] = "idle";
       }
       const durationMs = Number(item.durationMs);
@@ -655,6 +809,9 @@ class VoiceInboxPlugin extends Plugin {
     this.recordingDisplayEl = null;
     this.recordingDisplayMode = "";
     this.processing = false;
+    this.dictation = null;
+    this.globalDictationRegistry = null;
+    this.dictationShortcutRegistered = false;
     this.googleTokenCache = null;
     this.applyInterfaceScale();
     this.durationProbed = new Set();
@@ -680,6 +837,11 @@ class VoiceInboxPlugin extends Plugin {
       id: "start-recording",
       name: "开始录音",
       callback: () => this.startRecording()
+    });
+    this.addCommand({
+      id: "start-system-recording",
+      name: "开始录制系统声音",
+      callback: () => this.startSystemRecording()
     });
     this.addCommand({
       id: "stop-recording",
@@ -739,6 +901,41 @@ class VoiceInboxPlugin extends Plugin {
         else new Notice("声笺：还没有可用于生成标题的转写。");
       }
     });
+    this.addCommand({
+      id: "speaker-latest",
+      name: "识别最近一条录音的说话人",
+      callback: () => {
+        const item = this.latestCompletedItem();
+        if (item) void this.diarizeItem(item);
+        else new Notice("声笺：还没有可用于话者识别的录音。");
+      }
+    });
+    this.addCommand({
+      id: "todos-latest",
+      name: "提取最近一条录音的待办并汇总",
+      callback: () => {
+        const item = this.latestCompletedItem();
+        if (item) void this.extractTodos(item);
+        else new Notice("声笺：还没有可提取待办的录音。");
+      }
+    });
+    this.addCommand({
+      id: "import-audio-files",
+      name: "导入音频或视频文件",
+      callback: () => this.openAudioImportPicker()
+    });
+    this.addCommand({
+      id: "import-video-url",
+      name: "从视频或 B 站链接导入",
+      callback: () => this.openVideoUrlDialog()
+    });
+    this.addCommand({
+      id: "toggle-dictation",
+      name: "开始或结束桌面听写",
+      callback: () => void this.toggleDictation()
+    });
+
+    this.registerDictationShortcut();
 
     this.app.workspace.onLayoutReady(() => {
       this.refreshViews();
@@ -748,6 +945,19 @@ class VoiceInboxPlugin extends Plugin {
   }
 
   onunload() {
+    this.unregisterDictationShortcut();
+    if (this.dictation) {
+      this.dictation.cancelled = true;
+      try {
+        if (this.dictation.mediaRecorder?.state !== "inactive") {
+          this.dictation.mediaRecorder.stop();
+        }
+      } catch {
+        // Ignore dictation cleanup errors.
+      }
+      for (const track of this.dictation.stream?.getTracks?.() || []) track.stop();
+      this.dictation = null;
+    }
     if (this.recording) {
       this.recording.finishAfterStop = true;
       this.recording.unloading = true;
@@ -759,6 +969,14 @@ class VoiceInboxPlugin extends Plugin {
         // Ignore cleanup errors.
       }
       for (const track of this.recording.stream.getTracks()) track.stop();
+      if (this.recording.sourceStreams) {
+        for (const sourceStream of this.recording.sourceStreams.values()) {
+          for (const track of sourceStream.getTracks()) track.stop();
+        }
+      }
+      if (this.recording.audioContext) {
+        void this.recording.audioContext.close().catch(() => {});
+      }
       if (this.recording.timerId) window.clearInterval(this.recording.timerId);
       if (this.recording.rotationTimerId) window.clearInterval(this.recording.rotationTimerId);
       this.recording = null;
@@ -766,6 +984,67 @@ class VoiceInboxPlugin extends Plugin {
     if (this.recordingDisplayEl) this.recordingDisplayEl.remove();
     this.recordingDisplayEl = null;
     this.recordingDisplayMode = "";
+  }
+
+  getElectronApi() {
+    try {
+      const electron = require("electron");
+      if (electron?.globalShortcut || electron?.clipboard) return electron;
+      if (electron?.remote?.globalShortcut || electron?.remote?.clipboard) return electron.remote;
+    } catch {
+      // Obsidian may run without the legacy Electron remote bridge.
+    }
+    try {
+      return require("@electron/remote");
+    } catch {
+      return null;
+    }
+  }
+
+  unregisterDictationShortcut() {
+    if (!this.dictationShortcutRegistered) return;
+    try {
+      if (this.dictationShortcut && this.globalDictationRegistry?.unregister) {
+        this.globalDictationRegistry.unregister(this.dictationShortcut);
+      }
+    } catch (error) {
+      console.warn("Voice Inbox could not unregister dictation shortcut", error);
+    }
+    this.dictationShortcutRegistered = false;
+  }
+
+  registerDictationShortcut(showNotice = false) {
+    this.unregisterDictationShortcut();
+    const shortcut = String(this.settings.dictationGlobalShortcut || "").trim();
+    if (!shortcut) return false;
+    const electron = this.getElectronApi();
+    const registry = electron?.globalShortcut;
+    if (!registry?.register) {
+      if (showNotice) {
+        new Notice("声笺：当前 Obsidian 环境未开放全局快捷键，请在 Obsidian 中为“开始或结束桌面听写”设置快捷键。");
+      }
+      return false;
+    }
+    try {
+      const registered = registry.register(shortcut, () => void this.toggleDictation());
+      this.dictationShortcutRegistered = Boolean(registered);
+      if (registered) {
+        this.globalDictationRegistry = registry;
+        this.dictationShortcut = shortcut;
+      }
+      if (showNotice) {
+        new Notice(
+          registered
+            ? `声笺：桌面听写全局快捷键已注册为 ${shortcut}。`
+            : `声笺：全局快捷键 ${shortcut} 注册失败，可能已被其他应用占用。`
+        );
+      }
+      return Boolean(registered);
+    } catch (error) {
+      console.warn("Voice Inbox could not register dictation shortcut", error);
+      if (showNotice) new Notice(`声笺：全局快捷键注册失败。${readableError(error)}`);
+      return false;
+    }
   }
 
   applyInterfaceScale() {
@@ -915,6 +1194,28 @@ class VoiceInboxPlugin extends Plugin {
 
     const actions = document.createElement("div");
     actions.className = "voice-inbox-recording-display-actions";
+
+    const sourceSelect = document.createElement("select");
+    sourceSelect.className = "voice-inbox-recording-display-source";
+    sourceSelect.dataset.action = "source";
+    sourceSelect.setAttribute("aria-label", "录音来源");
+    sourceSelect.title = "切换录音来源，不会中断当前录音";
+    for (const [value, text] of [
+      ["microphone", "麦克风"],
+      ["system", "系统声音"],
+      ["mixed", "麦克风 + 系统声音"]
+    ]) {
+      const option = document.createElement("option");
+      option.value = value;
+      option.textContent = text;
+      sourceSelect.appendChild(option);
+    }
+    sourceSelect.value = core.normalizeRecordingSource(recording.source);
+    sourceSelect.disabled = Boolean(recording.sourceSwitching);
+    sourceSelect.addEventListener("change", () => {
+      void this.changeRecordingSource(sourceSelect.value);
+    });
+    actions.appendChild(sourceSelect);
 
     const pause = document.createElement("button");
     pause.type = "button";
@@ -1186,12 +1487,41 @@ class VoiceInboxPlugin extends Plugin {
     const paused = state === "paused";
     const pause = this.recordingDisplayEl.querySelector('[data-action="pause"]');
     if (pause) pause.textContent = paused ? "继续" : "暂停";
+    const sourceSelect = this.recordingDisplayEl.querySelector('[data-action="source"]');
+    if (sourceSelect) {
+      const source = core.normalizeRecordingSource(recording.source);
+      if (sourceSelect.value !== source) sourceSelect.value = source;
+      sourceSelect.disabled = Boolean(recording.sourceSwitching);
+    }
     this.recordingDisplayEl.classList.toggle("is-paused", paused);
     this.updateRecordingStripLiveText(recording);
   }
 
   async saveState() {
     await this.saveData({ settings: this.settings, queue: this.queue });
+  }
+
+  noteTemplateOptions() {
+    return { template: String(this.settings.noteTemplate || "") };
+  }
+
+  allocateUniquePath(path, id, extension = "") {
+    let candidate = normalizePath(path);
+    const suffix = String(id || Date.now()).replace(/[^a-z0-9]/gi, "").slice(-6) || "copy";
+    const insertSuffix = (value, index) => {
+      const pattern = new RegExp(`\\.${extension.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`, "i");
+      if (pattern.test(value)) return value.replace(pattern, `-${suffix}${index || ""}.${extension}`);
+      return `${value}-${suffix}${index || ""}`;
+    };
+    let counter = 0;
+    while (
+      this.app.vault.getAbstractFileByPath(candidate) ||
+      this.queue.some((item) => item.notePath === candidate || item.audioPath === candidate)
+    ) {
+      counter += 1;
+      candidate = normalizePath(insertSuffix(path, counter));
+    }
+    return candidate;
   }
 
   async activateView() {
@@ -1283,7 +1613,7 @@ class VoiceInboxPlugin extends Plugin {
         for (const item of items) {
           const start = `<!-- voice-inbox:${item.id}:start -->`;
           if (!next.includes(start)) continue;
-          next = core.replaceQueueItemMarkdown(next, item);
+          next = core.replaceQueueItemMarkdown(next, item, this.noteTemplateOptions());
         }
         if (next !== original) await this.app.vault.modify(noteFile, next);
       } catch (error) {
@@ -1340,30 +1670,346 @@ class VoiceInboxPlugin extends Plugin {
       : `${String(minutes).padStart(2, "0")}:${String(seconds).padStart(2, "0")}`;
   }
 
-  async startRecording(title = "") {
+  recordingAudioConstraints() {
+    return {
+      echoCancellation: true,
+      noiseSuppression: true,
+      autoGainControl: true
+    };
+  }
+
+  async acquireMicrophoneStream() {
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      throw new Error("当前环境不支持麦克风录音。");
+    }
+    return navigator.mediaDevices.getUserMedia({
+      audio: this.recordingAudioConstraints()
+    });
+  }
+
+  systemAudioSetupHint() {
+    return "请安装 BlackHole 2ch 等虚拟声卡，在系统“音频 MIDI 设置”中创建包含虚拟声卡与扬声器/耳机的多输出设备，把系统输出切换到该多输出设备，再到“设置 → 声笺 → 音频来源与桌面听写”选择该虚拟输入设备。";
+  }
+
+  isVirtualAudioInput(device) {
+    return SYSTEM_AUDIO_DEVICE_PATTERN.test(String(device?.label || ""));
+  }
+
+  findVirtualAudioInput(devices) {
+    return (devices || []).find((device) => this.isVirtualAudioInput(device)) || null;
+  }
+
+  async listSystemAudioInputDevices({ requestPermission = false } = {}) {
+    if (!navigator.mediaDevices || !navigator.mediaDevices.enumerateDevices) return [];
+    const read = async () => {
+      try {
+        const devices = await navigator.mediaDevices.enumerateDevices();
+        return devices
+          .filter((device) => device.kind === "audioinput")
+          .map((device, index) => ({
+            deviceId: String(device.deviceId || ""),
+            label: String(device.label || "").trim(),
+            fallbackLabel: `音频输入 ${index + 1}`
+          }));
+      } catch (error) {
+        console.warn("Voice Inbox failed to list audio input devices", error);
+        return [];
+      }
+    };
+    let devices = await read();
+    if (requestPermission && devices.length && devices.every((device) => !device.label)) {
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        for (const track of stream.getTracks()) track.stop();
+      } catch (error) {
+        console.warn("Voice Inbox could not request audio permission for device labels", error);
+      }
+      devices = await read();
+    }
+    return devices.map(({ deviceId, label, fallbackLabel }) => ({
+      deviceId,
+      label: label || fallbackLabel
+    }));
+  }
+
+  async refreshSystemAudioDeviceOptions(dropdown, options = {}) {
+    if (!dropdown || !dropdown.selectEl || typeof document === "undefined") return;
+    const devices = await this.listSystemAudioInputDevices({
+      requestPermission: Boolean(options.requestPermission)
+    });
+    const currentValue = String(this.settings.systemAudioInputDeviceId || "").trim();
+    const selectEl = dropdown.selectEl;
+    selectEl.replaceChildren();
+    const add = (value, text) => {
+      const option = document.createElement("option");
+      option.value = value;
+      option.textContent = text;
+      selectEl.appendChild(option);
+    };
+    add("", "自动检测虚拟声卡");
+    for (const device of devices) {
+      add(
+        device.deviceId,
+        `${device.label}${this.isVirtualAudioInput(device) ? "（虚拟声卡）" : ""}`
+      );
+    }
+    if (currentValue && !devices.some((device) => device.deviceId === currentValue)) {
+      add(currentValue, "已保存的设备（当前不可用）");
+    }
+    selectEl.value = currentValue;
+    dropdown.setValue(currentValue);
+  }
+
+  async acquireSystemAudioStream() {
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      throw new Error("当前环境不支持录音。");
+    }
+    const savedId = String(this.settings.systemAudioInputDeviceId || "").trim();
+    let device = null;
+    if (savedId) {
+      device = { deviceId: savedId, label: "已配置的系统声音输入", configured: true };
+    } else {
+      const devices = await this.listSystemAudioInputDevices();
+      device = this.findVirtualAudioInput(devices);
+    }
+    if (device) {
+      try {
+        return await navigator.mediaDevices.getUserMedia({
+          audio: {
+            ...(device.deviceId ? { deviceId: { exact: device.deviceId } } : {}),
+            echoCancellation: false,
+            noiseSuppression: false,
+            autoGainControl: false
+          }
+        });
+      } catch (error) {
+        if (device.configured) {
+          throw new Error(
+            `无法打开已配置的系统声音输入设备，请在“设置 → 声笺 → 音频来源与桌面听写”重新选择。${readableError(
+              error
+            )}`
+          );
+        }
+        throw new Error(
+          `无法打开系统声音输入设备“${device.label}”。${readableError(error)}`
+        );
+      }
+    }
+    const isMac = typeof process !== "undefined" && process.platform === "darwin";
+    if (!isMac && navigator.mediaDevices.getDisplayMedia) {
+      try {
+        const displayStream = await navigator.mediaDevices.getDisplayMedia({
+          video: true,
+          audio: true
+        });
+        for (const track of displayStream.getVideoTracks()) track.enabled = false;
+        if (!displayStream.getAudioTracks().length) {
+          for (const track of displayStream.getTracks()) track.stop();
+          throw new Error("所选内容没有可用的系统音频，请选择“共享系统音频”。");
+        }
+        return displayStream;
+      } catch (error) {
+        console.warn("Voice Inbox display audio capture failed", error);
+      }
+    }
+    throw new Error(`未检测到可用的系统声音输入设备。${this.systemAudioSetupHint()}`);
+  }
+
+  async acquireRecordingSourceStreams(source) {
+    const acquired = new Map();
+    let actualSource = source;
+    let warning = "";
+    try {
+      if (source === "microphone" || source === "mixed") {
+        acquired.set("microphone", await this.acquireMicrophoneStream());
+      }
+      if (source === "system" || source === "mixed") {
+        try {
+          acquired.set("system", await this.acquireSystemAudioStream());
+        } catch (error) {
+          if (source === "mixed") {
+            actualSource = "microphone";
+            warning =
+              "无法录制系统声音，已改为仅麦克风录音。可在“设置 → 声笺 → 音频来源与桌面听写”配置系统声音输入设备。";
+            console.warn("Voice Inbox could not acquire system audio", error);
+          } else {
+            throw error;
+          }
+        }
+      }
+      return { acquired, actualSource, warning };
+    } catch (error) {
+      this.stopSourceStreams(acquired.values());
+      throw error;
+    }
+  }
+
+  stopSourceStreams(streams) {
+    for (const stream of streams || []) {
+      for (const track of stream?.getTracks?.() || []) track.stop();
+    }
+  }
+
+  attachRecordingSource(recording, kind, sourceStream) {
+    const audioOnlyStream = new MediaStream(sourceStream.getAudioTracks());
+    const node = recording.audioContext.createMediaStreamSource(audioOnlyStream);
+    node.connect(recording.audioDestination);
+    recording.sourceStreams.set(kind, sourceStream);
+    recording.sourceNodes.set(kind, node);
+    for (const track of sourceStream.getAudioTracks()) {
+      track.addEventListener("ended", () => {
+        if (recording.sourceStreams.get(kind) !== sourceStream) return;
+        this.handleRecordingSourceEnded(recording, kind);
+      });
+    }
+  }
+
+  detachRecordingSource(recording, kind) {
+    const node = recording.sourceNodes.get(kind);
+    recording.sourceNodes.delete(kind);
+    if (node) {
+      try {
+        node.disconnect();
+      } catch (error) {
+        console.warn("Voice Inbox failed to disconnect recording source", error);
+      }
+    }
+    const sourceStream = recording.sourceStreams.get(kind);
+    recording.sourceStreams.delete(kind);
+    if (sourceStream) {
+      for (const track of sourceStream.getTracks()) track.stop();
+    }
+  }
+
+  handleRecordingSourceEnded(recording, kind) {
+    if (this.recording !== recording || recording.stopping) return;
+    if (!recording.sourceStreams.has(kind)) return;
+    this.detachRecordingSource(recording, kind);
+    const sourceIncludesKind =
+      kind === "microphone" ? recording.source !== "system" : recording.source !== "microphone";
+    if (sourceIncludesKind) {
+      const fallback =
+        recording.source !== "mixed" ? "" : kind === "system" ? "microphone" : "system";
+      if (fallback && recording.sourceStreams.has(fallback)) {
+        recording.source = fallback;
+        new Notice(
+          `声笺：${recordingSourceLabel(kind)}已结束，已切换为${recordingSourceLabel(fallback)}。`
+        );
+      } else {
+        new Notice(
+          `声笺：${recordingSourceLabel(kind)}已结束，当前没有可用的录音来源，录音将停止并保存。`
+        );
+        void this.stopRecording({ confirmed: true });
+        return;
+      }
+    }
+    this.refreshViews();
+  }
+
+  async changeRecordingSource(value) {
+    const recording = this.recording;
+    if (!recording || recording.stopping) return false;
+    if (recording.sourceSwitching) {
+      this.updateRecordingDisplay();
+      return false;
+    }
+    const nextSource = core.normalizeRecordingSource(value);
+    const previousSource = core.normalizeRecordingSource(recording.source);
+    if (nextSource === previousSource) return true;
+    const needSystem = nextSource === "system" || nextSource === "mixed";
+    const needMicrophone = nextSource === "microphone" || nextSource === "mixed";
+    const acquired = new Map();
+    recording.sourceSwitching = true;
+    this.updateRecordingDisplay();
+    try {
+      if (needMicrophone && !recording.sourceStreams.has("microphone")) {
+        acquired.set("microphone", await this.acquireMicrophoneStream());
+      }
+      if (needSystem && !recording.sourceStreams.has("system")) {
+        acquired.set("system", await this.acquireSystemAudioStream());
+      }
+    } catch (error) {
+      this.stopSourceStreams(acquired.values());
+      recording.sourceSwitching = false;
+      if (this.recording === recording) {
+        new Notice(
+          `声笺：无法切换为${recordingSourceLabel(nextSource)}，已保留${recordingSourceLabel(
+            previousSource
+          )}录音。${readableError(error)}`
+        );
+        this.refreshViews();
+      }
+      return false;
+    }
+    if (this.recording !== recording || recording.stopping) {
+      this.stopSourceStreams(acquired.values());
+      recording.sourceSwitching = false;
+      return false;
+    }
+    const attachedKinds = [];
+    try {
+      for (const [kind, sourceStream] of acquired) {
+        this.attachRecordingSource(recording, kind, sourceStream);
+        attachedKinds.push(kind);
+      }
+    } catch (error) {
+      for (const kind of attachedKinds) this.detachRecordingSource(recording, kind);
+      this.stopSourceStreams(acquired.values());
+      recording.sourceSwitching = false;
+      if (this.recording === recording) {
+        new Notice(
+          `声笺：无法切换为${recordingSourceLabel(nextSource)}，已保留${recordingSourceLabel(
+            previousSource
+          )}录音。${readableError(error)}`
+        );
+        this.refreshViews();
+      }
+      return false;
+    }
+    if (!needSystem) this.detachRecordingSource(recording, "system");
+    if (!needMicrophone) this.detachRecordingSource(recording, "microphone");
+    recording.source = nextSource;
+    recording.sourceSwitching = false;
+    if (recording.audioContext?.state === "suspended") {
+      void recording.audioContext.resume().catch(() => {});
+    }
+    new Notice(`声笺：录音来源已切换为${recordingSourceLabel(nextSource)}。`);
+    this.refreshViews();
+    return true;
+  }
+
+  async startRecording(title = "", recordingOptions = {}) {
     if (this.recording) {
       new Notice("声笺：已经在录音。");
       return;
     }
-    if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === "undefined") {
-      new Notice("声笺：当前环境不支持麦克风录音。");
+    if (!navigator.mediaDevices || typeof MediaRecorder === "undefined") {
+      new Notice("声笺：当前环境不支持录音。");
       return;
     }
+    const requestedSource = core.normalizeRecordingSource(
+      recordingOptions.source !== undefined
+        ? recordingOptions.source
+        : this.settings.recordingSource
+    );
     const mimeType = this.chooseRecorderMimeType();
-    let stream;
+    let source = requestedSource;
+    let sourceWarning = "";
+    let audioContext = null;
+    let acquiredStreams = null;
+    let recording = null;
     try {
-      stream = await navigator.mediaDevices.getUserMedia({
-        audio: {
-          echoCancellation: true,
-          noiseSuppression: true,
-          autoGainControl: true
-        }
-      });
-    } catch (error) {
-      new Notice(`声笺：无法访问麦克风。${readableError(error)}`);
-      return;
-    }
-    try {
+      const AudioContextClass = window.AudioContext || window.webkitAudioContext;
+      if (!AudioContextClass) throw new Error("当前环境不支持音频混合。");
+      audioContext = new AudioContextClass();
+      const audioDestination = audioContext.createMediaStreamDestination();
+      const acquired = await this.acquireRecordingSourceStreams(requestedSource);
+      acquiredStreams = acquired.acquired;
+      source = acquired.actualSource;
+      sourceWarning = acquired.warning;
+      if (audioContext.state === "suspended") {
+        void audioContext.resume().catch(() => {});
+      }
       const options = { audioBitsPerSecond: this.settings.recordingBitrate };
       if (mimeType) options.mimeType = mimeType;
       const startedAt = new Date();
@@ -1371,8 +2017,14 @@ class VoiceInboxPlugin extends Plugin {
       const sessionId = core.makeRecordingId(startedAt);
       const displayTitle =
         String(title || "").trim() || `录音 ${core.formatDisplayDateTime(startedAt)}`;
-      const recording = {
-        stream,
+      recording = {
+        stream: audioDestination.stream,
+        source,
+        audioContext,
+        audioDestination,
+        sourceStreams: new Map(),
+        sourceNodes: new Map(),
+        sourceSwitching: false,
         mediaRecorder: null,
         currentPart: null,
         recorderOptions: options,
@@ -1405,15 +2057,26 @@ class VoiceInboxPlugin extends Plugin {
         unloading: false,
         timerId: 0
       };
+      for (const [kind, sourceStream] of acquiredStreams) {
+        this.attachRecordingSource(recording, kind, sourceStream);
+      }
+      acquiredStreams = null;
       this.recording = recording;
       this.startRecorderPart(recording);
       recording.timerId = window.setInterval(() => this.refreshRecordingUi(), 250);
       if (liveEnabled) this.startLiveTap(recording);
       this.refreshViews();
+      if (sourceWarning) new Notice(`声笺：${sourceWarning}`);
     } catch (error) {
-      for (const track of stream.getTracks()) track.stop();
-      new Notice(`声笺：无法开始录音。${readableError(error)}`);
+      if (acquiredStreams) this.stopSourceStreams(acquiredStreams.values());
+      if (recording) this.cleanupRecorder(recording);
+      else if (audioContext) void audioContext.close().catch(() => {});
+      new Notice(`声笺：无法开始录音（${recordingSourceLabel(source)}）。${readableError(error)}`);
     }
+  }
+
+  startSystemRecording(title = "") {
+    return this.startRecording(title, { source: "system" });
   }
 
   async setRecordingLiveTranscription(enabled) {
@@ -1793,6 +2456,26 @@ class VoiceInboxPlugin extends Plugin {
       }
     }
     for (const track of recording.stream.getTracks()) track.stop();
+    if (recording.sourceStreams) {
+      for (const sourceStream of recording.sourceStreams.values()) {
+        for (const track of sourceStream.getTracks()) track.stop();
+      }
+      recording.sourceStreams.clear();
+    }
+    if (recording.sourceNodes) {
+      for (const node of recording.sourceNodes.values()) {
+        try {
+          node.disconnect();
+        } catch (error) {
+          console.warn("Voice Inbox failed to disconnect recording source during cleanup", error);
+        }
+      }
+      recording.sourceNodes.clear();
+    }
+    if (recording.audioContext) {
+      void recording.audioContext.close().catch(() => {});
+      recording.audioContext = null;
+    }
     if (this.recording === recording) this.recording = null;
     this.refreshViews();
   }
@@ -1815,12 +2498,15 @@ class VoiceInboxPlugin extends Plugin {
       if (!durationMs && part.stoppedAt instanceof Date) {
         durationMs = Math.max(0, part.stoppedAt.getTime() - part.startedAt.getTime());
       }
-      const audioPath = core.recordingAudioPath(
-        this.settings.audioFolder,
+      const requestedAudioPath = core.recordingAudioPathForSettings(
+        this.settings,
         part.startedAt,
         id,
-        extension
+        extension,
+        recording.displayTitle,
+        recording.source
       );
+      const audioPath = this.allocateUniquePath(requestedAudioPath, id, extension);
       const folder = audioPath.split("/").slice(0, -1).join("/");
       await this.ensureFolder(folder);
       await this.app.vault.createBinary(normalizePath(audioPath), arrayBuffer);
@@ -1829,7 +2515,8 @@ class VoiceInboxPlugin extends Plugin {
         title: recording.displayTitle,
         audioPath,
         createdAt: part.startedAt,
-        mimeType: recording.mimeType
+        mimeType: recording.mimeType,
+        source: recording.source
       });
       item.durationMs = durationMs;
       if (recording.liveEnabled) {
@@ -1855,13 +2542,25 @@ class VoiceInboxPlugin extends Plugin {
     }
   }
 
-  makeQueueItem({ id, title, audioPath, createdAt, mimeType }) {
+  makeQueueItem({ id, title, audioPath, createdAt, mimeType, source = "microphone", originalSourceUrl = "" }) {
     const date = createdAt instanceof Date ? createdAt : new Date(createdAt || Date.now());
+    const itemId = id || core.makeRecordingId(date);
+    const safeTitle = core.sanitizeFileName(title, `录音 ${core.formatDisplayDateTime(date)}`);
+    const requestedNotePath = core.recordingNotePathForSettings(
+      this.settings,
+      date,
+      safeTitle,
+      itemId
+    );
+    const notePath =
+      this.settings.noteWriteMode === "perRecording"
+        ? this.allocateUniquePath(requestedNotePath, itemId, "md")
+        : normalizePath(requestedNotePath);
     return {
-      id: id || core.makeRecordingId(date),
-      title: core.sanitizeFileName(title, `录音 ${core.formatDisplayDateTime(date)}`),
+      id: itemId,
+      title: safeTitle,
       audioPath: normalizePath(audioPath),
-      notePath: normalizePath(core.recordingNotePath(this.settings.noteFolder, date)),
+      notePath,
       createdAt: date.getTime(),
       createdAtLabel: core.formatDisplayDateTime(date),
       durationMs: 0,
@@ -1884,7 +2583,15 @@ class VoiceInboxPlugin extends Plugin {
       meetingSummary: "",
       summaryStatus: "idle",
       summaryError: "",
-      summaryOwner: true
+      summaryOwner: true,
+      source,
+      originalSourceUrl,
+      speakerTranscript: "",
+      speakerSegments: [],
+      speakerStatus: "idle",
+      speakerError: "",
+      speakerCount: 0,
+      todos: []
     };
   }
 
@@ -1913,7 +2620,8 @@ class VoiceInboxPlugin extends Plugin {
     const item = this.makeQueueItem({
       title: file.basename,
       audioPath: file.path,
-      createdAt: new Date()
+      createdAt: new Date(),
+      source: "existing-audio"
     });
     this.queue.push(item);
     await this.writeItemToNote(item);
@@ -1921,6 +2629,468 @@ class VoiceInboxPlugin extends Plugin {
     this.refreshViews();
     new Notice("声笺：音频已加入转写队列。");
     if (this.settings.autoTranscribe) void this.processQueue();
+  }
+
+  openAudioImportPicker() {
+    const input = document.createElement("input");
+    input.type = "file";
+    input.multiple = true;
+    input.accept = "audio/*,video/*";
+    input.style.display = "none";
+    input.addEventListener("change", () => {
+      const files = [...(input.files || [])];
+      input.remove();
+      if (files.length) void this.importFileObjects(files);
+    });
+    document.body.appendChild(input);
+    input.click();
+  }
+
+  async importFileObjects(files, source = "audio-file") {
+    const supported = [...files].filter((file) => {
+      const extension = extensionOf(file.name);
+      return AUDIO_EXTENSIONS.has(extension) || /^(?:audio|video)\//i.test(file.type || "");
+    });
+    if (!supported.length) {
+      new Notice("声笺：请选择音频或视频文件。");
+      return [];
+    }
+    if (this.settings.autoTranscribe && !this.importingFiles) {
+      const confirmed = await this.confirmAction({
+        title: `确认导入 ${supported.length} 个文件？`,
+        description: "文件会复制到 Obsidian 仓库，并在开启自动转写时依次调用转写服务。",
+        details: ["转写服务可能会产生额外费用。", "原始文件不会被修改。"],
+        confirmLabel: "导入"
+      });
+      if (!confirmed) return [];
+    }
+    this.importingFiles = true;
+    const imported = [];
+    try {
+      for (const file of supported) {
+        try {
+          const bytes = await file.arrayBuffer();
+          imported.push(
+            await this.importBinaryAudio({
+              bytes,
+              filename: file.name,
+              mimeType: file.type,
+              title: file.name.replace(/\.[^.]+$/, ""),
+              source,
+              originalSourceUrl: String(file.webkitRelativePath || "")
+            })
+          );
+        } catch (error) {
+          new Notice(`声笺：导入“${file.name}”失败。${readableError(error)}`);
+        }
+      }
+    } finally {
+      this.importingFiles = false;
+    }
+    if (imported.length) {
+      new Notice(`声笺：已导入 ${imported.length} 个文件并加入转写队列。`);
+      this.refreshViews();
+      if (this.settings.autoTranscribe) void this.processQueue();
+    }
+    return imported;
+  }
+
+  async importBinaryAudio({
+    bytes,
+    filename,
+    mimeType = "",
+    title = "",
+    source = "audio-file",
+    originalSourceUrl = ""
+  }) {
+    const date = new Date();
+    const id = core.makeRecordingId(date);
+    let extension = extensionOf(filename);
+    if (!AUDIO_EXTENSIONS.has(extension)) {
+      extension = core.mimeToExtension(mimeType || "audio/webm");
+    }
+    if (!AUDIO_EXTENSIONS.has(extension)) {
+      throw new Error("不支持该文件格式。");
+    }
+    const safeTitle =
+      String(title || filename.replace(/\.[^.]+$/, "")).trim() ||
+      `导入 ${core.formatDisplayDateTime(date)}`;
+    const requestedPath = core.recordingAudioPathForSettings(
+      this.settings,
+      date,
+      id,
+      extension,
+      safeTitle,
+      source
+    );
+    const audioPath = this.allocateUniquePath(requestedPath, id, extension);
+    await this.ensureFolder(audioPath.split("/").slice(0, -1).join("/"));
+    await this.app.vault.createBinary(normalizePath(audioPath), bytes);
+    const item = this.makeQueueItem({
+      id,
+      title: safeTitle,
+      audioPath,
+      createdAt: date,
+      mimeType: mimeType || MIME_BY_EXTENSION[extension] || "application/octet-stream",
+      source,
+      originalSourceUrl
+    });
+    item.durationMs = await measureAudioDuration(bytes);
+    this.queue.push(item);
+    await this.writeItemToNote(item);
+    await this.saveState();
+    this.refreshViews();
+    return item;
+  }
+
+  openVideoUrlDialog() {
+    document.querySelector(".voice-inbox-video-dialog-overlay")?.remove();
+    const overlay = document.createElement("div");
+    overlay.className = "voice-inbox-speaker-dialog-overlay voice-inbox-video-dialog-overlay";
+    const dialog = document.createElement("div");
+    dialog.className = "voice-inbox-speaker-dialog";
+    const title = document.createElement("h3");
+    title.textContent = "从视频或 B 站链接导入";
+    const hint = document.createElement("p");
+    hint.className = "voice-inbox-hint";
+    hint.textContent = `将调用本机 yt-dlp 下载音频。当前可执行文件：${this.settings.ytdlpPath || "yt-dlp"}`;
+    const input = document.createElement("input");
+    input.type = "url";
+    input.className = "voice-inbox-speaker-dialog-input";
+    input.placeholder = "https://www.bilibili.com/video/...";
+    const error = document.createElement("p");
+    error.className = "voice-inbox-speaker-dialog-error";
+    error.hidden = true;
+    const actions = document.createElement("div");
+    actions.className = "voice-inbox-speaker-dialog-actions";
+    const cancel = document.createElement("button");
+    cancel.type = "button";
+    cancel.className = "voice-inbox-speaker-dialog-cancel";
+    cancel.textContent = "取消";
+    const confirm = document.createElement("button");
+    confirm.type = "button";
+    confirm.className = "voice-inbox-speaker-dialog-confirm";
+    confirm.textContent = "下载并导入";
+    actions.append(cancel, confirm);
+    dialog.append(title, hint, input, error, actions);
+    overlay.appendChild(dialog);
+    const close = () => overlay.remove();
+    cancel.addEventListener("click", close);
+    overlay.addEventListener("click", (event) => {
+      if (event.target === overlay) close();
+    });
+    const submit = () => {
+      const url = input.value.trim();
+      try {
+        const parsed = new URL(url);
+        if (!["http:", "https:"].includes(parsed.protocol)) throw new Error("protocol");
+      } catch {
+        error.textContent = "请输入有效的 http 或 https 视频链接。";
+        error.hidden = false;
+        input.focus();
+        return;
+      }
+      close();
+      void this.importFromVideoUrl(url);
+    };
+    confirm.addEventListener("click", submit);
+    input.addEventListener("keydown", (event) => {
+      if (event.key === "Enter") {
+        event.preventDefault();
+        submit();
+      }
+    });
+    document.body.appendChild(overlay);
+    input.focus();
+  }
+
+  async importFromVideoUrl(url) {
+    if (this.settings.autoTranscribe) {
+      const confirmed = await this.confirmAction({
+        title: "确认下载并导入视频音频？",
+        description: "将调用本机 yt-dlp 下载音频、保存到仓库，并按当前设置自动转写。",
+        details: [
+          "下载过程会访问对应视频站点。",
+          "转写服务可能会产生额外费用。"
+        ],
+        confirmLabel: "下载并导入"
+      });
+      if (!confirmed) return null;
+    }
+    const notice = new Notice("声笺：正在调用 yt-dlp 获取视频信息，请稍候…", 0);
+    const fs = require("fs");
+    const os = require("os");
+    const path = require("path");
+    const { execFile } = require("child_process");
+    const { promisify } = require("util");
+    const execFileAsync = promisify(execFile);
+    const tempDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "voice-inbox-"));
+    try {
+      const executable = String(this.settings.ytdlpPath || "yt-dlp").trim() || "yt-dlp";
+      const outputTemplate = path.join(tempDir, "source.%(ext)s");
+      const args = [
+        "--no-playlist",
+        "--no-warnings",
+        "--no-simulate",
+        "--no-progress",
+        "-f",
+        "bestaudio[ext=m4a]/bestaudio/best",
+        "--print",
+        "%(title)s",
+        "-o",
+        outputTemplate
+      ];
+      if (this.settings.ytdlpCookies) {
+        args.push("--cookies", String(this.settings.ytdlpCookies));
+      }
+      args.push(url);
+      const { stdout } = await execFileAsync(executable, args, {
+        maxBuffer: 20 * 1024 * 1024,
+        timeout: 15 * 60 * 1000
+      });
+      const files = (await fs.promises.readdir(tempDir)).filter((name) => !name.endsWith(".part"));
+      if (!files.length) throw new Error("yt-dlp 没有生成音频文件。");
+      const downloadedPath = path.join(tempDir, files[0]);
+      const bytes = await fs.promises.readFile(downloadedPath);
+      const extension = extensionOf(downloadedPath);
+      const titleLine = String(stdout || "")
+        .replace(/\r/g, "\n")
+        .split("\n")
+        .map((line) => line.trim())
+        .filter(Boolean)
+        .pop();
+      const host = new URL(url).hostname;
+      const source = /bilibili|bilibili\.tv|b23\.tv/i.test(host) ? "bilibili" : "video-url";
+      const item = await this.importBinaryAudio({
+        bytes,
+        filename: downloadedPath,
+        mimeType: MIME_BY_EXTENSION[extension] || "audio/mpeg",
+        title: titleLine || `视频导入 ${core.formatDisplayDateTime(new Date())}`,
+        source,
+        originalSourceUrl: url
+      });
+      notice.hide();
+      new Notice(`声笺：已导入“${item.title}”并加入转写队列。`);
+      if (this.settings.autoTranscribe) void this.processQueue();
+      return item;
+    } catch (error) {
+      notice.hide();
+      const message = readableError(error);
+      if (/ENOENT/i.test(message)) {
+        new Notice("声笺：找不到 yt-dlp。请先安装 yt-dlp，或在设置中填写其绝对路径。");
+      } else {
+        new Notice(`声笺：视频或 B 站链接导入失败。${message}`);
+      }
+      return null;
+    } finally {
+      void fs.promises.rm(tempDir, { recursive: true, force: true }).catch(() => {});
+    }
+  }
+
+  async toggleDictation() {
+    if (this.dictation) {
+      this.stopDictation();
+      return;
+    }
+    await this.startDictation();
+  }
+
+  async startDictation() {
+    if (this.recording) {
+      new Notice("声笺：正在录音，无法同时开始桌面听写。");
+      return;
+    }
+    if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === "undefined") {
+      new Notice("声笺：当前环境不支持桌面听写。");
+      return;
+    }
+    let stream;
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({
+        audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true }
+      });
+      const mimeType = this.chooseRecorderMimeType();
+      const options = { audioBitsPerSecond: this.settings.recordingBitrate };
+      if (mimeType) options.mimeType = mimeType;
+      const mediaRecorder = new MediaRecorder(stream, options);
+      const dictation = {
+        stream,
+        mediaRecorder,
+        mimeType: mimeType || mediaRecorder.mimeType || "audio/webm",
+        chunks: [],
+        stopping: false,
+        cancelled: false
+      };
+      mediaRecorder.addEventListener("dataavailable", (event) => {
+        if (event.data?.size) dictation.chunks.push(event.data);
+      });
+      mediaRecorder.addEventListener("stop", () => {
+        void this.finishDictation(dictation);
+      });
+      mediaRecorder.addEventListener("error", (event) => {
+        new Notice(`声笺：桌面听写录音失败。${readableError(event.error || new Error("录音错误"))}`);
+        dictation.cancelled = true;
+        for (const track of dictation.stream.getTracks()) track.stop();
+        if (this.dictation === dictation) this.dictation = null;
+        this.refreshViews();
+      });
+      mediaRecorder.start(500);
+      this.dictation = dictation;
+      this.refreshViews();
+      new Notice("声笺：桌面听写已开始，再次触发快捷键或命令即可结束。", 4000);
+    } catch (error) {
+      for (const track of stream?.getTracks?.() || []) track.stop();
+      new Notice(`声笺：无法开始桌面听写。${readableError(error)}`);
+    }
+  }
+
+  stopDictation() {
+    const dictation = this.dictation;
+    if (!dictation || dictation.stopping) return;
+    dictation.stopping = true;
+    try {
+      if (dictation.mediaRecorder.state !== "inactive") dictation.mediaRecorder.stop();
+    } catch (error) {
+      console.warn("Voice Inbox failed to stop dictation", error);
+    }
+  }
+
+  async finishDictation(dictation) {
+    for (const track of dictation.stream.getTracks()) track.stop();
+    if (this.dictation === dictation) this.dictation = null;
+    this.refreshViews();
+    if (dictation.cancelled) return;
+    const blob = new Blob(dictation.chunks, { type: dictation.mimeType });
+    if (blob.size < 64) {
+      new Notice("声笺：听写录音数据为空。");
+      return;
+    }
+    const validation = core.validateTranscriptionSettings(this.settings);
+    const providerIds = this.usableTranscriptionProviderIds();
+    if (!providerIds.length) {
+      new Notice(`声笺：无法转写听写内容。${validation || "请先配置转写服务。"}`);
+      return;
+    }
+    new Notice("声笺：正在转写听写内容…", 3000);
+    try {
+      const definitions = providerIds
+        .map((providerId) => core.providerDefinition(providerId))
+        .filter(Boolean);
+      let sendBlob = blob;
+      let filename = `dictation.${core.mimeToExtension(dictation.mimeType)}`;
+      if (definitions.some((definition) => definition.forceWav)) {
+        const decoded = await decodeAudio(await blob.arrayBuffer());
+        sendBlob = new Blob([encodeMonoWav16k(decoded, 0, decoded.duration, 16000)], {
+          type: "audio/wav"
+        });
+        filename = "dictation.wav";
+      }
+      const { text } = await this.requestTranscriptionWithFallback(
+        sendBlob,
+        filename,
+        providerIds,
+        new Set()
+      );
+      const transcript = core.applyGlossary(
+        core.mergeTranscriptParts([String(text || "")]),
+        this.settings.glossary
+      );
+      if (!transcript) throw new Error("转写服务返回了空文本。");
+      await this.deliverDictationText(transcript);
+    } catch (error) {
+      new Notice(`声笺：桌面听写失败。${readableError(error)}`);
+    }
+  }
+
+  async writeSystemClipboard(text) {
+    const electron = this.getElectronApi();
+    if (electron?.clipboard?.writeText) {
+      electron.clipboard.writeText(text);
+      return;
+    }
+    if (navigator.clipboard?.writeText) {
+      try {
+        await navigator.clipboard.writeText(text);
+        return;
+      } catch {
+        // Fall back to Electron or the legacy DOM clipboard path.
+      }
+    }
+    const textarea = document.createElement("textarea");
+    textarea.value = text;
+    textarea.style.position = "fixed";
+    textarea.style.opacity = "0";
+    document.body.appendChild(textarea);
+    textarea.select();
+    const copied = document.execCommand?.("copy");
+    textarea.remove();
+    if (copied) return;
+    throw new Error("当前环境无法写入系统剪贴板。");
+  }
+
+  async simulateSystemPaste() {
+    const { execFile } = require("child_process");
+    const { promisify } = require("util");
+    const execFileAsync = promisify(execFile);
+    const platform = typeof process !== "undefined" ? process.platform : "";
+    if (platform === "darwin") {
+      await execFileAsync("osascript", [
+        "-e",
+        'tell application "System Events" to keystroke "v" using command down'
+      ]);
+    } else if (platform === "win32") {
+      await execFileAsync("powershell.exe", [
+        "-NoProfile",
+        "-Command",
+        "Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.SendKeys]::SendWait('^v')"
+      ]);
+    } else if (platform === "linux") {
+      await execFileAsync("xdotool", ["key", "--clearmodifiers", "ctrl+v"]);
+    } else {
+      throw new Error(`暂不支持在 ${platform || "当前系统"} 自动粘贴。`);
+    }
+  }
+
+  async deliverDictationText(text) {
+    const value = String(text || "").trim();
+    if (!value) return;
+    const target = this.settings.dictationTarget;
+    if (target === "editor") {
+      const view = this.app.workspace.getActiveViewOfType(MarkdownView);
+      if (view?.editor) {
+        const before = view.editor.getRange({ line: 0, ch: 0 }, view.editor.getCursor());
+        const prefix = before && !/\s$/.test(before) ? " " : "";
+        view.editor.replaceSelection(`${prefix}${value}`);
+        return;
+      }
+    }
+    try {
+      await this.writeSystemClipboard(value);
+    } catch (error) {
+      const view = this.app.workspace.getActiveViewOfType(MarkdownView);
+      if (view?.editor) {
+        view.editor.replaceSelection(value);
+        return;
+      }
+      throw error;
+    }
+    if (target === "paste") {
+      try {
+        await new Promise((resolve) => window.setTimeout(resolve, 120));
+        await this.simulateSystemPaste();
+        return;
+      } catch (error) {
+        console.warn("Voice Inbox system paste failed, falling back to clipboard", error);
+      }
+    }
+    if (target === "paste") {
+      const view = this.app.workspace.getActiveViewOfType(MarkdownView);
+      if (view?.editor) {
+        view.editor.replaceSelection(value);
+        return;
+      }
+    }
+    new Notice("声笺：听写内容已复制到剪贴板。");
   }
 
   async writeItemToNote(item) {
@@ -1932,14 +3102,105 @@ class VoiceInboxPlugin extends Plugin {
     } else {
       const parent = notePath.split("/").slice(0, -1).join("/");
       await this.ensureFolder(parent);
-      text = core.initialDailyNote(new Date(item.createdAt));
+      text =
+        this.settings.noteWriteMode === "perRecording"
+          ? `# ${core.sanitizeFileName(item.title, "录音")}\n`
+          : core.initialDailyNote(new Date(item.createdAt));
     }
-    const next = core.replaceQueueItemMarkdown(text, item);
+    const next = core.replaceQueueItemMarkdown(text, item, this.noteTemplateOptions());
     if (existing instanceof TFile) {
       if (next !== text) await this.app.vault.modify(existing, next);
     } else {
       await this.app.vault.create(notePath, next);
     }
+    if (this.settings.autoCollectTodos && item.summaryOwner !== false) {
+      await this.syncItemTodos(item);
+    }
+  }
+
+  async syncItemTodos(item) {
+    if (!item || item.summaryOwner === false) return;
+    const todoPath = normalizePath(
+      core.normalizeFolder(this.settings.todoNotePath) ||
+        core.DEFAULT_SETTINGS.todoNotePath
+    );
+    const existing = this.app.vault.getAbstractFileByPath(todoPath);
+    if (!(existing instanceof TFile) && !core.normalizeTodoItems(item.todos).length) return;
+    let text = existing instanceof TFile ? await this.app.vault.read(existing) : core.initialTodoNote();
+    const escapedId = String(item.id).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const previousPattern = new RegExp(
+      `<!-- voice-inbox-todo:${escapedId}:start -->([\\s\\S]*?)<!-- voice-inbox-todo:${escapedId}:end -->`
+    );
+    const previous = previousPattern.exec(text)?.[1] || "";
+    const checked = new Map(
+      core
+        .parseTodoItems(previous)
+        .map((todo) => [todo.text.toLocaleLowerCase(), todo.checked])
+    );
+    const todos = core.normalizeTodoItems(item.todos).map((todo) => ({
+      ...todo,
+      checked: checked.has(todo.text.toLocaleLowerCase())
+        ? checked.get(todo.text.toLocaleLowerCase())
+        : todo.checked
+    }));
+    item.todos = todos;
+    const next = core.replaceTodoBlock(text, item);
+    if (next === text) return;
+    if (existing instanceof TFile) {
+      await this.app.vault.modify(existing, next);
+    } else {
+      const folder = todoPath.split("/").slice(0, -1).join("/");
+      await this.ensureFolder(folder);
+      await this.app.vault.create(todoPath, next);
+    }
+  }
+
+  async removeItemTodoBlock(itemId) {
+    const todoPath = normalizePath(
+      core.normalizeFolder(this.settings.todoNotePath) ||
+        core.DEFAULT_SETTINGS.todoNotePath
+    );
+    const file = this.app.vault.getAbstractFileByPath(todoPath);
+    if (!(file instanceof TFile)) return;
+    const text = await this.app.vault.read(file);
+    const next = core.removeTodoBlock(text, itemId);
+    if (next !== text) await this.app.vault.modify(file, next);
+  }
+
+  async exportGlossary() {
+    const path = normalizePath(
+      core.normalizeFolder(this.settings.glossaryFilePath) ||
+        core.DEFAULT_SETTINGS.glossaryFilePath
+    );
+    const content = core.glossaryToMarkdown(this.settings.glossary);
+    const existing = this.app.vault.getAbstractFileByPath(path);
+    if (existing instanceof TFile) {
+      await this.app.vault.modify(existing, content);
+    } else {
+      await this.ensureFolder(path.split("/").slice(0, -1).join("/"));
+      await this.app.vault.create(path, content);
+    }
+    new Notice(`声笺：术语词典已导出到 ${path}。`);
+  }
+
+  async importGlossary() {
+    const path = normalizePath(
+      core.normalizeFolder(this.settings.glossaryFilePath) ||
+        core.DEFAULT_SETTINGS.glossaryFilePath
+    );
+    const file = this.app.vault.getAbstractFileByPath(path);
+    if (!(file instanceof TFile)) {
+      new Notice(`声笺：找不到词典文件 ${path}，请先创建或修改词典路径。`);
+      return;
+    }
+    const rules = core.normalizeGlossary(await this.app.vault.read(file));
+    if (!rules.length) {
+      new Notice("声笺：词典文件中没有可导入的“错误 => 正确”规则。");
+      return;
+    }
+    this.settings.glossary = rules;
+    await this.saveState();
+    new Notice(`声笺：已从 ${path} 导入 ${rules.length} 条术语规则。`);
   }
 
   async retryItem(id, options = {}) {
@@ -1974,6 +3235,12 @@ class VoiceInboxPlugin extends Plugin {
     item.meetingSummary = "";
     item.summaryStatus = "idle";
     item.summaryError = "";
+    item.speakerTranscript = "";
+    item.speakerSegments = [];
+    item.speakerStatus = "idle";
+    item.speakerError = "";
+    item.speakerCount = 0;
+    item.todos = [];
     if (item.sessionId) item.summaryOwner = Boolean(item.isFinalPart);
     await this.saveState();
     await this.writeItemToNote(item);
@@ -2011,6 +3278,12 @@ class VoiceInboxPlugin extends Plugin {
       item.meetingSummary = "";
       item.summaryStatus = "idle";
       item.summaryError = "";
+      item.speakerTranscript = "";
+      item.speakerSegments = [];
+      item.speakerStatus = "idle";
+      item.speakerError = "";
+      item.speakerCount = 0;
+      item.todos = [];
       if (item.sessionId) item.summaryOwner = Boolean(item.isFinalPart);
       await this.writeItemToNote(item);
       count += 1;
@@ -2122,6 +3395,12 @@ class VoiceInboxPlugin extends Plugin {
       : input;
   }
 
+  latestCompletedItem() {
+    return [...this.queue]
+      .filter((candidate) => candidate.status === "done" && candidate.transcript)
+      .sort((left, right) => (right.completedAt || right.createdAt || 0) - (left.completedAt || left.createdAt || 0))[0];
+  }
+
   sessionItems(item) {
     if (!item?.sessionId) return item ? [item] : [];
     return this.queue
@@ -2161,23 +3440,29 @@ class VoiceInboxPlugin extends Plugin {
     this.refreshViews();
     try {
       const extra = String(this.settings.polishPrompt || "").trim();
-      const systemPrompt = extra
-        ? `${POLISH_SYSTEM_PROMPT}\n\n用户补充要求：\n${extra}`
-        : POLISH_SYSTEM_PROMPT;
-      const polishedText = await this.requestChatCompletion(
+      const glossaryText = core.formatGlossary(this.settings.glossary);
+      const promptParts = [POLISH_SYSTEM_PROMPT];
+      if (glossaryText) promptParts.push(`必须使用以下术语替换规则：\n${glossaryText}`);
+      if (extra) promptParts.push(`用户补充要求：\n${extra}`);
+      const speakerContext = String(item.speakerTranscript || "").trim();
+      const polishInput = speakerContext
+        ? `话者识别结果（说话人编号必须保持一致）：\n${speakerContext}\n\n原始转写：\n${item.transcript}`
+        : item.transcript;
+      const polishedText = core.applyGlossary(
+        await this.requestChatCompletion(
         [
-          { role: "system", content: systemPrompt },
-          { role: "user", content: item.transcript }
+            { role: "system", content: promptParts.join("\n\n") },
+            { role: "user", content: polishInput }
         ],
         "AI 润色服务"
+        ),
+        this.settings.glossary
       );
       item.polishedText = polishedText;
       item.customSpeakerNames = [];
       item.polishStatus = "done";
       item.polishError = "";
       delete item.speakerText;
-      delete item.speakerStatus;
-      delete item.speakerError;
       await this.writeItemToNote(item);
       await this.saveState();
       this.refreshViews();
@@ -2323,12 +3608,14 @@ class VoiceInboxPlugin extends Plugin {
           ],
           "自动标题服务"
         );
-        title = cleanGeneratedTitle(rawTitle);
+        title = cleanGeneratedTitle(core.applyGlossary(rawTitle, this.settings.glossary));
       } catch (error) {
         console.warn("Voice Inbox title generation failed, using local fallback", error);
       }
     }
-    if (!title) title = core.deriveTitleFromText(content, 20);
+    if (!title) {
+      title = core.applyGlossary(core.deriveTitleFromText(content, 20), this.settings.glossary);
+    }
     if (!title) {
       for (const candidate of group) {
         candidate.titleStatus = "failed";
@@ -2378,6 +3665,144 @@ class VoiceInboxPlugin extends Plugin {
     return this.generateTitle(item, { silent: true });
   }
 
+  async diarizeItem(input, options = {}) {
+    const item = this.itemForAction(input);
+    if (!item) return false;
+    if (item.status !== "done" || !item.transcript) {
+      if (!options.silent) new Notice("声笺：这段录音还没有可标注说话人的转写文本。");
+      return false;
+    }
+    if (item.audioDeleted) {
+      if (!options.silent) new Notice("声笺：录音文件已删除，无法进行音频话者识别。");
+      return false;
+    }
+    if (item.speakerStatus === "processing") return false;
+    item.speakerStatus = "processing";
+    item.speakerError = "";
+    await this.saveState();
+    this.refreshViews();
+    try {
+      const audioFile = this.app.vault.getAbstractFileByPath(normalizePath(item.audioPath));
+      if (!(audioFile instanceof TFile)) throw new Error("找不到对应的音频文件。");
+      const decoded = await decodeAudio(await this.app.vault.readBinary(audioFile));
+      const frames = extractSpeakerFrames(decoded);
+      if (!frames.length) throw new Error("音频中没有检测到足够的清晰语音。");
+      const turns = core.clusterSpeakerFrames(frames, {
+        speakerCount: Number(this.settings.speakerCount) || 0,
+        maxSpeakers: Number(this.settings.speakerMax) || 4
+      });
+      if (!turns.length) throw new Error("话者识别没有得到有效的发言时间段。");
+      const speakerTranscript = core.applyGlossary(
+        core.buildSpeakerTranscript(item.transcript, turns),
+        this.settings.glossary
+      );
+      item.speakerTranscript = speakerTranscript;
+      item.speakerSegments = turns.map((turn) => ({
+        start: Math.round(turn.start * 10) / 10,
+        end: Math.round(turn.end * 10) / 10,
+        speaker: turn.speaker
+      }));
+      item.speakerCount = new Set(turns.map((turn) => turn.speaker)).size;
+      item.speakerStatus = "done";
+      item.speakerError = "";
+      await this.writeItemToNote(item);
+      await this.saveState();
+      this.refreshViews();
+      if (!options.silent) {
+        new Notice(`声笺：已完成本地话者识别，共识别 ${item.speakerCount} 位说话人。`);
+      }
+      return true;
+    } catch (error) {
+      item.speakerStatus = "failed";
+      item.speakerError = readableError(error);
+      await this.writeItemToNote(item);
+      await this.saveState();
+      this.refreshViews();
+      if (!options.silent) new Notice(`声笺：话者识别失败。${item.speakerError}`);
+      return false;
+    }
+  }
+
+  async extractTodos(input, options = {}) {
+    const item = this.itemForAction(input);
+    if (!item) return false;
+    const group = this.sessionItems(item);
+    const owner = [...group]
+      .reverse()
+      .find((candidate) => candidate.status === "done" && (candidate.polishedText || candidate.transcript || candidate.meetingSummary));
+    if (!owner) {
+      if (!options.silent) new Notice("声笺：还没有可提取待办的文本。");
+      return false;
+    }
+    const content =
+      owner.meetingSummary ||
+      owner.polishedText ||
+      owner.transcript ||
+      group.map((candidate) => candidate.polishedText || candidate.transcript || "").join("\n\n");
+    let todos = core.parseTodoItems(
+      core.applyGlossary(owner.meetingSummary || "", this.settings.glossary)
+    );
+    let usedAi = false;
+    if (!todos.length) {
+      todos = core.extractLooseTodoItems(
+        core.applyGlossary(content, this.settings.glossary)
+      );
+    }
+    if (!todos.length && core.validateTextAiSettings(this.settings) === "") {
+      if (!options.silent && !options.confirmed) {
+        const confirmed = await this.confirmAction({
+          title: "确认使用 AI 提取待办？",
+          description: "当前内容没有明确的复选框待办，将调用 AI 文本服务从会议纪要或转写中提取任务。",
+          details: ["AI 文本服务可能会产生额外费用。", "提取结果会写入统一待办笔记。"],
+          confirmLabel: "提取待办"
+        });
+        if (!confirmed) return false;
+      }
+      const prompt = [
+        "你是一名会议待办提取助手。",
+        "只提取原文明确要求执行、跟进、确认或交付的任务，不得把一般讨论臆造成任务。",
+        "每项独立一行，必须使用 Markdown 复选框格式“- [ ] 任务内容”。",
+        "如果原文没有待办，只输出“无”。不要输出其他解释。"
+      ].join("\n");
+      try {
+        const raw = await this.requestChatCompletion(
+          [
+            { role: "system", content: prompt },
+            { role: "user", content }
+          ],
+          "待办提取服务"
+        );
+        todos = core.parseTodoItems(core.applyGlossary(raw, this.settings.glossary));
+        usedAi = true;
+      } catch (error) {
+        if (!options.silent) new Notice(`声笺：AI 提取待办失败。${readableError(error)}`);
+        return false;
+      }
+    }
+    if (!todos.length) {
+      if (!options.silent) new Notice("声笺：没有从当前内容中识别到明确待办。");
+      return false;
+    }
+    const existing = new Map(
+      core.normalizeTodoItems(owner.todos).map((todo) => [todo.text.toLocaleLowerCase(), todo])
+    );
+    for (const todo of todos) {
+      const key = todo.text.toLocaleLowerCase();
+      if (!existing.has(key)) existing.set(key, todo);
+    }
+    for (const candidate of group) {
+      candidate.todos = candidate.id === owner.id ? [...existing.values()] : [];
+      await this.writeItemToNote(candidate);
+    }
+    await this.syncItemTodos(owner);
+    await this.saveState();
+    this.refreshViews();
+    if (!options.silent) {
+      new Notice(`声笺：已提取 ${existing.size} 项待办${usedAi ? "（AI）" : ""}，并更新统一待办笔记。`);
+    }
+    return true;
+  }
+
   async summarizeItem(input, options = {}) {
     const item = this.itemForAction(input);
     if (!item) return false;
@@ -2423,12 +3848,15 @@ class VoiceInboxPlugin extends Plugin {
       .join("\n\n");
     const title = item.liveTitle || item.title || "会议";
     const extra = String(this.settings.summaryPrompt || "").trim();
-    const systemPrompt = extra
-      ? `${MEETING_SUMMARY_SYSTEM_PROMPT}\n\n用户补充要求：\n${extra}`
-      : MEETING_SUMMARY_SYSTEM_PROMPT;
+    const glossaryText = core.formatGlossary(this.settings.glossary);
+    const systemParts = [MEETING_SUMMARY_SYSTEM_PROMPT];
+    if (glossaryText) systemParts.push(`必须使用以下术语替换规则：\n${glossaryText}`);
+    if (extra) systemParts.push(`用户补充要求：\n${extra}`);
+    const systemPrompt = systemParts.join("\n\n");
     const owner = usable[usable.length - 1];
     try {
-      const summary = await this.requestChatCompletion(
+      const summary = core.applyGlossary(
+        await this.requestChatCompletion(
         [
           { role: "system", content: systemPrompt },
           {
@@ -2437,16 +3865,21 @@ class VoiceInboxPlugin extends Plugin {
           }
         ],
         "会议纪要服务"
+        ),
+        this.settings.glossary
       );
+      const summaryTodos = core.parseTodoItems(summary);
       for (const candidate of group) {
         candidate.summaryOwner = candidate.id === owner.id;
         candidate.meetingSummary = summary;
+        candidate.todos = candidate.id === owner.id ? summaryTodos : [];
         candidate.summaryStatus = "done";
         candidate.summaryError = "";
         await this.writeItemToNote(candidate);
       }
       await this.saveState();
       this.refreshViews();
+      if (this.settings.autoCollectTodos) await this.syncItemTodos(owner);
       if (!options.silent) new Notice("声笺：会议纪要已生成并写入笔记。");
       return true;
     } catch (error) {
@@ -2518,6 +3951,9 @@ class VoiceInboxPlugin extends Plugin {
         await this.saveState();
         await this.writeItemToNote(item);
         this.refreshViews();
+        if (item.status === "done" && this.settings.autoSpeaker) {
+          await this.diarizeItem(item, { silent: true });
+        }
         if (item.status === "done" && this.settings.autoPolish) {
           await this.polishItem(item, { silent: true });
         }
@@ -2527,6 +3963,9 @@ class VoiceInboxPlugin extends Plugin {
           (!item.sessionId || item.isFinalPart)
         ) {
           await this.summarizeItem(item, { silent: true });
+        }
+        if (item.status === "done" && this.settings.autoCollectTodos) {
+          await this.extractTodos(item, { silent: true });
         }
         if (item.status === "done" && this.settings.autoTitle) {
           await this.maybeAutoGenerateTitle(item);
@@ -2601,6 +4040,11 @@ class VoiceInboxPlugin extends Plugin {
       item.customSpeakerNames = [];
       item.polishStatus = "idle";
       item.polishError = "";
+      item.speakerTranscript = "";
+      item.speakerSegments = [];
+      item.speakerStatus = "idle";
+      item.speakerError = "";
+      item.todos = [];
     }
     item.providerSignature = providerSignature;
 
@@ -2637,6 +4081,7 @@ class VoiceInboxPlugin extends Plugin {
     }
     item.transcript = core.mergeTranscriptParts(item.segmentTexts);
     if (!item.transcript) throw new Error("转写服务返回了空文本。");
+    item.transcript = core.applyGlossary(item.transcript, this.settings.glossary);
     if (item.liveDraft) {
       item.liveDraft = "";
       await this.saveState();
@@ -3530,6 +4975,7 @@ class VoiceInboxPlugin extends Plugin {
       );
       const noteGroups = new Map();
       for (const item of removable) {
+        await this.removeItemTodoBlock(item.id).catch(() => {});
         const notePath = normalizePath(item.notePath);
         if (!notePath) continue;
         const group = noteGroups.get(notePath) || [];
@@ -3606,6 +5052,7 @@ class VoiceInboxPlugin extends Plugin {
       }
     } else {
       for (const item of removable) {
+        await this.removeItemTodoBlock(item.id).catch(() => {});
         core.clearQueueItemTranscript(item);
         changed += 1;
         try {
@@ -3715,7 +5162,9 @@ class VoiceInboxView extends ItemView {
       const dot = document.createElement("span");
       dot.className = `voice-inbox-recording-dot ${recorderState === "paused" ? "is-paused" : ""}`;
       const state = document.createElement("span");
-      state.textContent = recorderState === "paused" ? "已暂停" : "录音中";
+      const sourceLabel = recordingSourceLabel(recording.source);
+      state.textContent =
+        recorderState === "paused" ? `已暂停 · ${sourceLabel}` : `录音中 · ${sourceLabel}`;
       this.timerEl = document.createElement("strong");
       this.timerEl.className = "voice-inbox-timer";
       this.timerEl.textContent = this.plugin.formatElapsed(this.plugin.recordingElapsedMs());
@@ -3733,6 +5182,31 @@ class VoiceInboxView extends ItemView {
       recorderCard.appendChild(titleLine);
       const controls = document.createElement("div");
       controls.className = "voice-inbox-controls";
+      const sourceSelect = document.createElement("select");
+      sourceSelect.className = "voice-inbox-recording-source-select";
+      sourceSelect.setAttribute("aria-label", "录音来源");
+      sourceSelect.title = "切换录音来源，不会中断当前录音";
+      for (const [value, text] of [
+        ["microphone", "麦克风"],
+        ["system", "系统声音"],
+        ["mixed", "麦克风 + 系统声音"]
+      ]) {
+        const option = document.createElement("option");
+        option.value = value;
+        option.textContent = text;
+        sourceSelect.appendChild(option);
+      }
+      sourceSelect.value = core.normalizeRecordingSource(recording.source);
+      sourceSelect.disabled = Boolean(recording.sourceSwitching);
+      sourceSelect.addEventListener("change", () => {
+        void this.plugin.changeRecordingSource(sourceSelect.value);
+      });
+      const sourceField = document.createElement("label");
+      sourceField.className = "voice-inbox-recording-source-field";
+      const sourceFieldText = document.createElement("span");
+      sourceFieldText.textContent = "来源";
+      sourceField.append(sourceFieldText, sourceSelect);
+      controls.appendChild(sourceField);
       if (recorderState === "paused") {
         controls.appendChild(createButton("继续", () => this.plugin.resumeRecording(), { icon: "play" }));
       } else {
@@ -3796,12 +5270,38 @@ class VoiceInboxView extends ItemView {
       );
       controls.appendChild(
         createButton(
+          "导入音频",
+          () => this.plugin.openAudioImportPicker(),
+          { icon: "upload", secondary: true }
+        )
+      );
+      controls.appendChild(
+        createButton(
+          "视频链接",
+          () => this.plugin.openVideoUrlDialog(),
+          { icon: "link", secondary: true, title: "使用 yt-dlp 导入视频或 B 站链接" }
+        )
+      );
+      controls.appendChild(
+        createButton(
+          this.plugin.dictation ? "结束听写" : "桌面听写",
+          () => void this.plugin.toggleDictation(),
+          { icon: "audio-lines", secondary: true }
+        )
+      );
+      controls.appendChild(
+        createButton(
           this.plugin.processing ? "正在处理队列" : "处理队列",
           () => void this.plugin.confirmAndProcessQueue(),
           { icon: "list-checks", secondary: true, disabled: this.plugin.processing }
         )
       );
       recorderCard.appendChild(controls);
+      const sourceHint = document.createElement("p");
+      sourceHint.className = "voice-inbox-hint";
+      sourceHint.textContent =
+        "开始录音后，可在顶部横条或本页随时切换麦克风、系统声音或两者混合；初始来源可在设置中配置。";
+      recorderCard.appendChild(sourceHint);
       const hint = document.createElement("p");
       hint.className = "voice-inbox-hint";
       hint.textContent = this.plugin.settings.liveTranscription
@@ -4019,6 +5519,16 @@ class VoiceInboxView extends ItemView {
     meta.className = "voice-inbox-queue-meta";
     const metaParts = [];
     if (item.createdAtLabel) metaParts.push(item.createdAtLabel);
+    const sourceLabels = {
+      microphone: "麦克风",
+      system: "系统声音",
+      mixed: "麦克风 + 系统声音",
+      "audio-file": "本地导入",
+      "existing-audio": "已有音频",
+      bilibili: "B 站导入",
+      "video-url": "视频链接导入"
+    };
+    if (sourceLabels[item.source]) metaParts.push(sourceLabels[item.source]);
     metaParts.push(
       Number(item.durationMs) > 0
         ? `时长 ${core.formatDurationMs(item.durationMs)}`
@@ -4035,6 +5545,9 @@ class VoiceInboxView extends ItemView {
     if (item.titleStatus === "processing") aiStates.push("标题生成中");
     if (item.summaryStatus === "processing") aiStates.push("纪要生成中");
     else if (item.summaryOwner !== false && item.meetingSummary) aiStates.push("已生成纪要");
+    if (item.speakerStatus === "processing") aiStates.push("话者识别中");
+    else if (item.speakerTranscript) aiStates.push(`${item.speakerCount || 1} 位说话人`);
+    if (item.todos?.length) aiStates.push(`${item.todos.length} 项待办`);
     if (aiStates.length) metaParts.push(aiStates.join(" · "));
     meta.textContent = metaParts.join(" · ");
     titleWrap.append(title, meta);
@@ -4125,6 +5638,28 @@ class VoiceInboxView extends ItemView {
             secondary: true,
             disabled: item.summaryStatus === "processing"
           }
+        )
+      );
+      actions.appendChild(
+        createButton(
+          item.speakerStatus === "processing"
+            ? "识别说话人中"
+            : item.speakerTranscript
+              ? "重新识别说话人"
+              : "识别说话人",
+          () => this.plugin.diarizeItem(item.id),
+          {
+            icon: "users",
+            secondary: true,
+            disabled: item.speakerStatus === "processing" || item.audioDeleted
+          }
+        )
+      );
+      actions.appendChild(
+        createButton(
+          item.todos?.length ? "更新待办" : "提取待办",
+          () => this.plugin.extractTodos(item.id),
+          { icon: "list-checks", secondary: true }
         )
       );
     }
@@ -5326,6 +6861,16 @@ class VoiceInboxListView extends ItemView {
     meta.className = "voice-inbox-detail-meta";
     const metaParts = [];
     if (item.createdAtLabel) metaParts.push(item.createdAtLabel);
+    const detailSourceLabels = {
+      microphone: "麦克风",
+      system: "系统声音",
+      mixed: "麦克风 + 系统声音",
+      "audio-file": "本地导入",
+      "existing-audio": "已有音频",
+      bilibili: "B 站导入",
+      "video-url": "视频链接导入"
+    };
+    if (detailSourceLabels[item.source]) metaParts.push(detailSourceLabels[item.source]);
     metaParts.push(
       Number(item.durationMs) > 0
         ? `时长 ${core.formatDurationMs(item.durationMs)}`
@@ -5333,6 +6878,8 @@ class VoiceInboxListView extends ItemView {
     );
     if (item.audioDeleted) metaParts.push("音频已删除");
     if (item.textDeleted) metaParts.push("文本已删除");
+    if (item.speakerTranscript) metaParts.push(`${item.speakerCount || 1} 位说话人`);
+    if (item.todos?.length) metaParts.push(`${item.todos.length} 项待办`);
     meta.textContent = metaParts.join(" · ");
     meta.appendChild(document.createTextNode(" · "));
     const statusBadge = document.createElement("span");
@@ -5420,6 +6967,28 @@ class VoiceInboxListView extends ItemView {
           }
         )
       );
+      actions.appendChild(
+        createButton(
+          item.speakerStatus === "processing"
+            ? "识别说话人中"
+            : item.speakerTranscript
+              ? "重新识别说话人"
+              : "识别说话人",
+          () => this.plugin.diarizeItem(item.id),
+          {
+            icon: "users",
+            secondary: true,
+            disabled: item.speakerStatus === "processing" || item.audioDeleted
+          }
+        )
+      );
+      actions.appendChild(
+        createButton(
+          item.todos?.length ? "更新待办" : "提取待办",
+          () => this.plugin.extractTodos(item.id),
+          { icon: "list-checks", secondary: true }
+        )
+      );
     }
     if (item.status !== "processing") {
       const remove = createButton(
@@ -5454,6 +7023,19 @@ class VoiceInboxListView extends ItemView {
     );
 
     if (item.status === "done") {
+      wrap.appendChild(
+        this.buildDetailSection("话者识别", item.speakerTranscript, {
+          key: "speakers",
+          iconName: "users",
+          modifier: "voice-inbox-detail-speakers",
+          emptyText:
+            item.speakerStatus === "processing"
+              ? "正在根据音频识别说话人…"
+              : item.speakerStatus === "failed"
+                ? item.speakerError || "话者识别失败。"
+                : "尚未识别。点击上方“识别说话人”根据音频声学特征区分发言。"
+        })
+      );
       const polishedText = String(item.polishedText || "");
       wrap.appendChild(
         this.buildDetailSection("AI 润色", item.polishedText, {
@@ -5484,6 +7066,19 @@ class VoiceInboxListView extends ItemView {
             item.summaryStatus === "processing"
               ? "正在生成会议纪要…"
               : "尚未生成会议纪要。点击上方“生成会议纪要”生成。"
+        })
+      );
+      const todos = core.normalizeTodoItems(
+        this.plugin.sessionItems(item).flatMap((candidate) =>
+          candidate.summaryOwner === false ? [] : candidate.todos || []
+        )
+      );
+      wrap.appendChild(
+        this.buildDetailSection("待办事项", core.renderTodoItems(todos), {
+          key: "todos",
+          iconName: "list-checks",
+          modifier: "voice-inbox-detail-todos",
+          emptyText: "尚未提取待办。点击上方“提取待办”写入统一待办笔记。"
         })
       );
     }
@@ -5652,6 +7247,7 @@ class VoiceInboxSettingTab extends PluginSettingTab {
   renderSettingsTabs(containerEl) {
     const tabs = [
       ["general", "通用"],
+      ["workflow", "工作流"],
       ["transcription", "转写服务"],
       ["ai", "AI 服务"],
       ["prompts", "提示词"],
@@ -6036,7 +7632,7 @@ class VoiceInboxSettingTab extends PluginSettingTab {
       );
     new Setting(containerEl)
       .setName("录音状态提示")
-      .setDesc("录音时是否额外显示状态提示。顶部横条可拖动把手移动，双击恢复居中，也可隐藏；隐藏后可从录音台或命令面板重新显示。全屏浮窗可查看状态并结束录音。")
+      .setDesc("录音时是否额外显示状态提示。顶部横条可切换录音来源、拖动把手移动、双击恢复居中，也可隐藏；隐藏后可从录音台或命令面板重新显示。全屏浮窗可查看状态、切换来源并结束录音。")
       .addDropdown((dropdown) =>
         dropdown
           .addOption("none", "无特别提示")
@@ -6093,6 +7689,258 @@ class VoiceInboxSettingTab extends PluginSettingTab {
           })
       );
 
+    }
+
+    if (activeTab === "workflow") {
+      containerEl.createEl("h3", { text: "话者识别与术语" });
+      new Setting(containerEl)
+        .setName("转写完成后自动识别说话人")
+        .setDesc("在本机分析音频的音高、频谱和能量特征，用聚类区分发言并生成带时间依据的“说话人 N”文本。完全离线，不发送额外请求。")
+        .addToggle((toggle) =>
+          toggle.setValue(Boolean(this.plugin.settings.autoSpeaker)).onChange(async (value) => {
+            this.plugin.settings.autoSpeaker = value;
+            await this.plugin.saveState();
+          })
+        );
+      new Setting(containerEl)
+        .setName("说话人数量")
+        .setDesc("自动模式会按聚类质量决定人数；已知人数时建议指定，准确率通常会更高。")
+        .addDropdown((dropdown) => {
+          dropdown.addOption("0", "自动判断");
+          dropdown.addOption("1", "1 人");
+          for (let count = 2; count <= 6; count += 1) {
+            dropdown.addOption(String(count), `${count} 人`);
+          }
+          dropdown
+            .setValue(String(Number(this.plugin.settings.speakerCount) || 0))
+            .onChange(async (value) => {
+              this.plugin.settings.speakerCount = Number(value) || 0;
+              if (this.plugin.settings.speakerCount > this.plugin.settings.speakerMax) {
+                this.plugin.settings.speakerMax = this.plugin.settings.speakerCount;
+              }
+              await this.plugin.saveState();
+            });
+        });
+      new Setting(containerEl)
+        .setName("自动模式最大人数")
+        .setDesc("自动判断时允许的最大说话人簇数量。人数越多，聚类计算量和误分风险越高。")
+        .addSlider((slider) =>
+          slider
+            .setLimits(2, 8, 1)
+            .setValue(clamp(Number(this.plugin.settings.speakerMax) || 4, 2, 8))
+            .setDynamicTooltip()
+            .onChange(async (value) => {
+              this.plugin.settings.speakerMax = Math.max(value, Number(this.plugin.settings.speakerCount) || 0, 2);
+              await this.plugin.saveState();
+            })
+        );
+      new Setting(containerEl)
+        .setName("术语词典")
+        .setDesc("每行一条“错误写法 => 正确写法”。转写、润色、标题、纪要和待办完成后会自动应用，也可导入导出为 Markdown。")
+        .addTextArea((text) =>
+          text
+            .setPlaceholder("思捷生品 => 硅基流动\n声笺应声 => 声笺")
+            .setValue(core.formatGlossary(this.plugin.settings.glossary))
+            .onChange(async (value) => {
+              this.plugin.settings.glossary = core.normalizeGlossary(value);
+              await this.plugin.saveState();
+            })
+        );
+      new Setting(containerEl)
+        .setName("术语词典导出文件")
+        .setDesc("导入时读取该文件；导出时会创建或覆盖它。")
+        .addText((text) =>
+          text
+            .setValue(this.plugin.settings.glossaryFilePath || "")
+            .onChange(async (value) => {
+              this.plugin.settings.glossaryFilePath = value;
+              await this.plugin.saveState();
+            })
+        )
+        .addButton((button) =>
+          button.setButtonText("导入").onClick(async () => {
+            await this.plugin.importGlossary();
+            this.display();
+          })
+        )
+        .addButton((button) =>
+          button.setButtonText("导出").onClick(() => this.plugin.exportGlossary())
+        );
+
+      containerEl.createEl("h3", { text: "待办汇总" });
+      new Setting(containerEl)
+        .setName("自动汇集待办到统一笔记")
+        .setDesc("会议纪要中的“- [ ]”任务会自动写入待办笔记；没有复选框时会优先做本地提取，必要时再调用 AI。已完成状态会保留。")
+        .addToggle((toggle) =>
+          toggle.setValue(Boolean(this.plugin.settings.autoCollectTodos)).onChange(async (value) => {
+            this.plugin.settings.autoCollectTodos = value;
+            await this.plugin.saveState();
+          })
+        );
+      new Setting(containerEl)
+        .setName("统一待办笔记")
+        .setDesc("将每场录音的待办写入独立标记块，便于统一查看和更新。")
+        .addText((text) =>
+          text
+            .setPlaceholder("声笺/待办.md")
+            .setValue(this.plugin.settings.todoNotePath || "")
+            .onChange(async (value) => {
+              this.plugin.settings.todoNotePath = value;
+              await this.plugin.saveState();
+            })
+        );
+
+      containerEl.createEl("h3", { text: "模板与命名" });
+      new Setting(containerEl)
+        .setName("笔记写入方式")
+        .setDesc("每日汇总保持现有方式；独立录音笔记会为每次录音创建单独的 Markdown 文件。")
+        .addDropdown((dropdown) =>
+          dropdown
+            .addOption("daily", "追加到当天汇总笔记")
+            .addOption("perRecording", "每次录音独立笔记")
+            .setValue(this.plugin.settings.noteWriteMode)
+            .onChange(async (value) => {
+              this.plugin.settings.noteWriteMode = value === "perRecording" ? "perRecording" : "daily";
+              await this.plugin.saveState();
+            })
+        );
+      new Setting(containerEl)
+        .setName("独立笔记命名模板")
+        .setDesc("可用变量：{{date}}、{{time}}、{{compactTime}}、{{title}}、{{id}}、{{source}}。路径分隔符 / 可创建子文件夹。")
+        .addText((text) =>
+          text
+            .setPlaceholder("{{date}}/{{title}}")
+            .setValue(this.plugin.settings.noteNamingTemplate || "")
+            .onChange(async (value) => {
+              this.plugin.settings.noteNamingTemplate = value;
+              await this.plugin.saveState();
+            })
+        );
+      new Setting(containerEl)
+        .setName("音频文件命名模板")
+        .setDesc("可用变量同上。默认使用每段录音的唯一 ID，避免同名覆盖。")
+        .addText((text) =>
+          text
+            .setPlaceholder("{{date}}/{{id}}-{{time}}")
+            .setValue(this.plugin.settings.audioNamingTemplate || "")
+            .onChange(async (value) => {
+              this.plugin.settings.audioNamingTemplate = value;
+              await this.plugin.saveState();
+            })
+        );
+      new Setting(containerEl)
+        .setName("录音笔记内容模板")
+        .setDesc("留空使用内置版式。可用变量：{{title}}、{{datetime}}、{{audio}}、{{transcript}}、{{speakers}}、{{polished}}、{{summary}}、{{todos}}、{{tags}}、{{duration}}、{{source}}。")
+        .addTextArea((text) =>
+          text
+            .setPlaceholder("## {{title}}\n\n{{audio}}\n\n### 转写\n{{transcript}}\n\n### 润色\n{{polished}}\n\n### 纪要\n{{summary}}\n\n### 待办\n{{todos}}")
+            .setValue(this.plugin.settings.noteTemplate || "")
+            .onChange(async (value) => {
+              this.plugin.settings.noteTemplate = value;
+              await this.plugin.saveState();
+            })
+        );
+
+      containerEl.createEl("h3", { text: "音频来源与桌面听写" });
+      new Setting(containerEl)
+        .setName("默认录音来源")
+        .setDesc("开始录音时使用的初始来源；录音开始后可在顶部横条或录音台中随时切换。系统声音在 macOS 上需要通过下方的虚拟声卡输入设备采集。")
+        .addDropdown((dropdown) =>
+          dropdown
+            .addOption("microphone", "麦克风")
+            .addOption("system", "系统声音")
+            .addOption("mixed", "麦克风 + 系统声音")
+            .setValue(core.normalizeRecordingSource(this.plugin.settings.recordingSource))
+            .onChange(async (value) => {
+              this.plugin.settings.recordingSource = core.normalizeRecordingSource(value);
+              await this.plugin.saveState();
+            })
+        );
+      containerEl.createEl("p", {
+        cls: "setting-item-description",
+        text: "macOS 系统声音设置：安装 BlackHole 2ch 后，打开“音频 MIDI 设置”→ 左下角“+”→“创建多输出设备”，勾选扬声器/耳机和 BlackHole 2ch（主设备选扬声器/耳机，BlackHole 勾选“漂移校正”）；再到“系统设置 → 声音 → 输出”选择该多输出设备。之后在下方选择 BlackHole 2ch，留空则自动检测虚拟声卡。"
+      });
+      new Setting(containerEl)
+        .setName("系统声音输入设备")
+        .setDesc("用于录制电脑正在播放的声音。留空时自动检测 BlackHole、Loopback、Soundflower、VB-Cable 等虚拟声卡。")
+        .addDropdown((dropdown) => {
+          const savedId = String(this.plugin.settings.systemAudioInputDeviceId || "").trim();
+          dropdown.addOption("", "自动检测虚拟声卡");
+          if (savedId) dropdown.addOption(savedId, "已保存的设备");
+          dropdown.setValue(savedId);
+          dropdown.onChange(async (value) => {
+            this.plugin.settings.systemAudioInputDeviceId = String(value || "").trim();
+            await this.plugin.saveState();
+          });
+          this.systemAudioDeviceDropdown = dropdown;
+          void this.plugin.refreshSystemAudioDeviceOptions(dropdown);
+        })
+        .addExtraButton((button) =>
+          button
+            .setIcon("refresh-cw")
+            .setTooltip("重新检测音频输入设备（可能需要麦克风权限以显示设备名称）")
+            .onClick(async () => {
+              await this.plugin.refreshSystemAudioDeviceOptions(this.systemAudioDeviceDropdown, {
+                requestPermission: true
+              });
+              new Notice("声笺：已刷新音频输入设备列表。");
+            })
+        );
+      new Setting(containerEl)
+        .setName("yt-dlp 可执行文件")
+        .setDesc("用于视频和 B 站链接导入。可填命令名或绝对路径；需要本机已安装 yt-dlp。")
+        .addText((text) =>
+          text
+            .setPlaceholder("yt-dlp")
+            .setValue(this.plugin.settings.ytdlpPath || "")
+            .onChange(async (value) => {
+              this.plugin.settings.ytdlpPath = value;
+              await this.plugin.saveState();
+            })
+        );
+      new Setting(containerEl)
+        .setName("yt-dlp Cookies 文件")
+        .setDesc("可选。需要登录或年龄验证的视频可使用浏览器导出的 Netscape 格式 Cookies 文件。")
+        .addText((text) =>
+          text
+            .setPlaceholder("/path/to/cookies.txt")
+            .setValue(this.plugin.settings.ytdlpCookies || "")
+            .onChange(async (value) => {
+              this.plugin.settings.ytdlpCookies = value;
+              await this.plugin.saveState();
+            })
+        );
+      new Setting(containerEl)
+        .setName("桌面听写文字去向")
+        .setDesc("自动粘贴需要系统辅助功能权限，并可能在服务返回时输入到当时获得焦点的应用；失败时会退回当前编辑器或剪贴板。")
+        .addDropdown((dropdown) =>
+          dropdown
+            .addOption("paste", "自动粘贴到当前应用")
+            .addOption("editor", "插入 Obsidian 当前编辑器")
+            .addOption("clipboard", "只复制到剪贴板")
+            .setValue(this.plugin.settings.dictationTarget || "paste")
+            .onChange(async (value) => {
+              this.plugin.settings.dictationTarget = value;
+              await this.plugin.saveState();
+            })
+        );
+      new Setting(containerEl)
+        .setName("桌面听写全局快捷键")
+        .setDesc("Electron 环境可用时注册全局快捷键；留空可只使用 Obsidian 命令。")
+        .addText((text) =>
+          text
+            .setPlaceholder("CommandOrControl+Alt+Space")
+            .setValue(this.plugin.settings.dictationGlobalShortcut || "")
+            .onChange(async (value) => {
+              this.plugin.settings.dictationGlobalShortcut = value;
+              await this.plugin.saveState();
+            })
+        )
+        .addButton((button) =>
+          button.setButtonText("注册快捷键").onClick(() => {
+            this.plugin.registerDictationShortcut(true);
+          })
+        );
     }
 
     if (activeTab === "transcription") {

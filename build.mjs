@@ -22,12 +22,12 @@ const inlinedCore = [
   "const core = (() => {",
   "  const module = { exports: {} };",
   "  const exports = module.exports;",
-  ...coreBody.split("\n").map((line) => `  ${line}`),
+  ...coreBody.split("\n").map((line) => (line ? `  ${line}` : "")),
   "  return module.exports;",
   "})();"
 ].join("\n");
 
-const bundled = entrySource.replace(coreImport, inlinedCore);
+const bundled = entrySource.replace(coreImport, () => inlinedCore);
 const relativeRequires = bundled.match(/require\(["']\.\.?\/[^"']+["']\)/g);
 
 if (relativeRequires) {

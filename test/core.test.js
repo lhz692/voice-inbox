@@ -112,7 +112,7 @@ test("migrates legacy flat provider settings into the selected provider config",
   assert.equal(settings.liveChunkSeconds, 30);
   assert.equal(settings.autoPolish, false);
   assert.equal(settings.autoMeetingSummary, false);
-  assert.equal(settings.autoSpeaker, undefined);
+  assert.equal(settings.autoSpeaker, false);
   assert.equal(settings.speakerPrompt, undefined);
   assert.equal(settings.autoTitle, true);
   assert.equal(settings.recentListMode, "clips");
@@ -616,4 +616,188 @@ test("computes local today, week, month, and custom date ranges", () => {
   assert.equal(core.dateRangeForPreset("all", now), null);
   assert.equal(core.dateRangeForPreset("custom", now, "", ""), null);
   assert.equal(core.parseLocalDate("2026-02-30"), null);
+});
+
+test("normalizes, imports, exports, and applies terminology rules", () => {
+  const glossary = core.normalizeGlossary(
+    "- 思捷生品 => 硅基流动\n声笺应声 -> 声笺\n重复规则=>一\n重复规则=>二"
+  );
+  assert.deepEqual(glossary, [
+    { from: "思捷生品", to: "硅基流动" },
+    { from: "声笺应声", to: "声笺" },
+    { from: "重复规则", to: "一" }
+  ]);
+  assert.equal(
+    core.applyGlossary("思捷生品和声笺应声都在使用，重复规则也一样。", glossary),
+    "硅基流动和声笺都在使用，一也一样。"
+  );
+  const exported = core.glossaryToMarkdown(glossary);
+  assert.match(exported, /- 思捷生品 => 硅基流动/);
+  assert.deepEqual(core.normalizeGlossary(exported), glossary);
+});
+
+test("renders configurable recording note templates", () => {
+  const item = {
+    id: "vi-template",
+    title: "产品周会",
+    audioPath: "附件/录音/周会.m4a",
+    createdAt: new Date(2026, 11, 28, 9, 30, 0).getTime(),
+    createdAtLabel: "2026-12-28 09:30:00",
+    status: "done",
+    progress: { done: 1, total: 1 },
+    segmentTexts: [],
+    transcript: "原始转写",
+    speakerTranscript: "说话人 1：大家好",
+    polishedText: "润色正文",
+    meetingSummary: "## 会议概览\n\n讨论发布。",
+    todos: [{ text: "周五发布", checked: false }],
+    tags: ["周会", "项目A"]
+  };
+  const markdown = core.markdownForQueueItem(item, {
+    template: [
+      "# {{title}}",
+      "{{date}} {{time}}",
+      "{{audio}}",
+      "## 话者",
+      "{{speakers}}",
+      "## 润色",
+      "{{polished}}",
+      "## 待办",
+      "{{todos}}"
+    ].join("\n")
+  });
+  assert.match(markdown, /# 产品周会/);
+  assert.match(markdown, /!\[\[附件\/录音\/周会\.m4a\]\]/);
+  assert.match(markdown, /说话人 1：大家好/);
+  assert.match(markdown, /- \[ \] 周五发布/);
+  assert.match(markdown, /voice-inbox:vi-template:start/);
+});
+
+test("supports per-recording note names and configurable audio names", () => {
+  const settings = core.migrateSettings({
+    noteWriteMode: "perRecording",
+    noteNamingTemplate: "{{date}}/{{title}}-{{source}}",
+    audioNamingTemplate: "{{date}}/{{title}}/{{id}}-{{compactTime}}",
+    audioFolder: "附件/录音",
+    noteFolder: "会议记录"
+  });
+  assert.equal(
+    core.recordingNotePathForSettings(
+      settings,
+      new Date(2026, 11, 28, 9, 30, 0),
+      "产品周会",
+      "vi-name"
+    ),
+    "会议记录/2026-12-28/产品周会-microphone.md"
+  );
+  assert.equal(
+    core.recordingAudioPathForSettings(
+      settings,
+      new Date(2026, 11, 28, 9, 30, 0),
+      "vi-name",
+      "m4a",
+      "产品周会",
+      "system"
+    ),
+    "附件/录音/2026-12-28/产品周会/vi-name-093000.m4a"
+  );
+
+  const defaults = core.migrateSettings({});
+  const date = new Date(2026, 11, 28, 9, 30, 0);
+  assert.equal(
+    core.recordingAudioPathForSettings(defaults, date, "vi-default", "webm"),
+    core.recordingAudioPath(defaults.audioFolder, date, "vi-default", "webm")
+  );
+});
+
+test("parses loose and checkbox todos and updates a centralized todo note", () => {
+  assert.deepEqual(core.parseTodoItems("- [ ] 完成设计\n- [x] 发布测试"), [
+    { text: "完成设计", checked: false },
+    { text: "发布测试", checked: true }
+  ]);
+  assert.deepEqual(
+    core.extractLooseTodoItems("## 待办事项\n- 张三：确认排期\n- [ ] 补测试"),
+    [
+      { text: "张三：确认排期", checked: false },
+      { text: "补测试", checked: false }
+    ]
+  );
+  const item = {
+    id: "vi-todo",
+    title: "周会",
+    summaryOwner: true,
+    todos: [
+      { text: "确认排期", checked: false },
+      { text: "补测试", checked: true }
+    ]
+  };
+  let note = core.initialTodoNote();
+  note = core.replaceTodoBlock(note, item);
+  assert.match(note, /voice-inbox-todo:vi-todo:start/);
+  assert.match(note, /- \[ \] 确认排期/);
+  item.todos[0].checked = true;
+  note = core.replaceTodoBlock(note, item);
+  assert.equal((note.match(/voice-inbox-todo:vi-todo:start/g) || []).length, 1);
+  assert.match(note, /- \[x\] 确认排期/);
+  const cleaned = core.removeTodoBlock(note, "vi-todo");
+  assert.doesNotMatch(cleaned, /确认排期/);
+});
+
+test("clusters acoustic speaker frames and maps transcript turns", () => {
+  const frames = [
+    { start: 0, end: 3, features: [1, 0, 0] },
+    { start: 3, end: 6, features: [1, 0.02, 0] },
+    { start: 6, end: 9, features: [0, 1, 0] },
+    { start: 9, end: 12, features: [0, 0.98, 0] }
+  ];
+  const turns = core.clusterSpeakerFrames(frames, { speakerCount: 2 });
+  assert.equal(new Set(turns.map((turn) => turn.speaker)).size, 2);
+  const transcript = core.buildSpeakerTranscript(
+    "第一段讨论方案。第二段确认负责人。",
+    turns
+  );
+  assert.match(transcript, /说话人 1：/);
+  assert.match(transcript, /说话人 2：/);
+});
+
+test("defaults all workflow extensions to safe migration values", () => {
+  const settings = core.migrateSettings({});
+  assert.equal(settings.noteWriteMode, "daily");
+  assert.equal(settings.autoCollectTodos, false);
+  assert.equal(settings.recordingSource, "microphone");
+  assert.equal(settings.systemAudioInputDeviceId, "");
+  assert.equal(settings.speakerCount, 0);
+  assert.equal(settings.speakerMax, 4);
+  assert.equal(settings.todoNotePath, "声笺/待办.md");
+  assert.deepEqual(settings.glossary, []);
+});
+
+test("migrates default recording source preference", () => {
+  assert.equal(core.migrateSettings({ recordingSource: "system" }).recordingSource, "system");
+  assert.equal(core.migrateSettings({ recordingSource: "mixed" }).recordingSource, "mixed");
+  assert.equal(core.migrateSettings({ recordingSource: "unknown" }).recordingSource, "microphone");
+  assert.equal(
+    core.migrateSettings({ systemAudioIncludeMicrophone: true }).recordingSource,
+    "microphone"
+  );
+  assert.equal(
+    core.migrateSettings({ systemAudioIncludeMicrophone: false }).recordingSource,
+    "microphone"
+  );
+  assert.equal(
+    core.migrateSettings({
+      recordingSource: "microphone",
+      systemAudioIncludeMicrophone: true
+    }).recordingSource,
+    "microphone"
+  );
+  assert.equal(
+    core.migrateSettings({ settings: { systemAudioIncludeMicrophone: true } }).recordingSource,
+    "microphone"
+  );
+  assert.equal(
+    core.migrateSettings({ systemAudioInputDeviceId: "  blackhole-id  " })
+      .systemAudioInputDeviceId,
+    "blackhole-id"
+  );
 });

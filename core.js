@@ -208,6 +208,23 @@ const BASE_DEFAULT_SETTINGS = Object.freeze({
   autoPolish: false,
   autoMeetingSummary: false,
   autoTitle: true,
+  autoSpeaker: false,
+  speakerCount: 0,
+  speakerMax: 4,
+  recordingSource: "microphone",
+  systemAudioInputDeviceId: "",
+  autoCollectTodos: false,
+  todoNotePath: "声笺/待办.md",
+  noteWriteMode: "daily",
+  noteNamingTemplate: "{{date}}/{{title}}",
+  audioNamingTemplate: "{{date}}/{{id}}-{{compactTime}}",
+  noteTemplate: "",
+  glossary: [],
+  glossaryFilePath: "声笺/术语词典.md",
+  ytdlpPath: "yt-dlp",
+  ytdlpCookies: "",
+  dictationTarget: "paste",
+  dictationGlobalShortcut: "CommandOrControl+Alt+Space",
   recentListMode: "clips",
   recentClipTitleMode: "heading",
   recordingDisplay: "none",
@@ -345,6 +362,32 @@ function migrateSettings(saved) {
   settings.recordingStripLiveLines = Number.isFinite(stripLiveLines)
     ? Math.max(2, Math.min(12, Math.round(stripLiveLines)))
     : 2;
+  settings.glossary = normalizeGlossary(settings.glossary ?? raw.glossaryText ?? "");
+  settings.autoSpeaker = Boolean(settings.autoSpeaker);
+  settings.speakerCount = clampInteger(Number(settings.speakerCount), 0, 6, 0);
+  settings.speakerMax = clampInteger(Number(settings.speakerMax), 2, 8, 4);
+  if (settings.speakerCount > settings.speakerMax) settings.speakerMax = settings.speakerCount;
+  settings.recordingSource = normalizeRecordingSource(settings.recordingSource);
+  settings.systemAudioInputDeviceId = String(settings.systemAudioInputDeviceId || "").trim();
+  settings.autoCollectTodos = Boolean(settings.autoCollectTodos);
+  settings.todoNotePath =
+    normalizeFolder(String(settings.todoNotePath || "")) || BASE_DEFAULT_SETTINGS.todoNotePath;
+  settings.noteWriteMode =
+    String(settings.noteWriteMode || "") === "perRecording" ? "perRecording" : "daily";
+  settings.noteNamingTemplate =
+    String(settings.noteNamingTemplate || "").trim() || BASE_DEFAULT_SETTINGS.noteNamingTemplate;
+  settings.audioNamingTemplate =
+    String(settings.audioNamingTemplate || "").trim() || BASE_DEFAULT_SETTINGS.audioNamingTemplate;
+  settings.noteTemplate = String(settings.noteTemplate || "");
+  settings.glossaryFilePath =
+    normalizeFolder(String(settings.glossaryFilePath || "")) ||
+    BASE_DEFAULT_SETTINGS.glossaryFilePath;
+  settings.ytdlpPath = String(settings.ytdlpPath || "").trim() || "yt-dlp";
+  settings.ytdlpCookies = String(settings.ytdlpCookies || "").trim();
+  settings.dictationTarget = ["paste", "editor", "clipboard"].includes(settings.dictationTarget)
+    ? settings.dictationTarget
+    : "paste";
+  settings.dictationGlobalShortcut = String(settings.dictationGlobalShortcut || "").trim();
 
   let providerId = typeof raw.provider === "string" ? raw.provider : settings.provider;
   if (!providerDefinition(providerId)) providerId = "openai-compatible";
@@ -419,6 +462,309 @@ function providerSignature(settings) {
         Object.keys(config).filter((key) => !/key|secret|token|json/i.test(key));
       return [providerId, ...keys.map((key) => [key, config[key]])];
     })
+  );
+}
+
+function clampInteger(value, minimum, maximum, fallback) {
+  if (!Number.isFinite(value)) return fallback;
+  return Math.max(minimum, Math.min(maximum, Math.round(value)));
+}
+
+function normalizeRecordingSource(value) {
+  return value === "system" || value === "mixed" ? value : "microphone";
+}
+
+function normalizeGlossaryRule(from, to) {
+  const wrong = String(from ?? "")
+    .replace(/[\r\n]+/g, " ")
+    .trim()
+    .slice(0, 160);
+  const right = String(to ?? "")
+    .replace(/[\r\n]+/g, " ")
+    .trim()
+    .slice(0, 160);
+  if (!wrong || !right || wrong === right) return null;
+  return { from: wrong, to: right };
+}
+
+function normalizeGlossary(input) {
+  const rows = Array.isArray(input)
+    ? input
+    : String(input ?? "")
+        .replace(/\r\n?/g, "\n")
+        .split("\n")
+        .map((line) =>
+          line
+            .replace(/^\s*(?:[-*+]|\d+[.)])\s*/, "")
+            .replace(/^\|?\s*|\s*\|?$/g, "")
+        );
+  const seen = new Set();
+  const rules = [];
+  for (const row of rows) {
+    let rule = null;
+    if (row && typeof row === "object") {
+      rule = normalizeGlossaryRule(row.from, row.to);
+    } else {
+      const line = String(row || "").trim();
+      if (!line || /^(?:错误|原词|from)\s*(?:=>|->|\t|\|)\s*(?:正确|替换|to)/i.test(line)) {
+        continue;
+      }
+      const parts = line.split(/\s*(?:=>|->|\t|\|)\s*/);
+      if (parts.length >= 2) rule = normalizeGlossaryRule(parts[0], parts[1]);
+    }
+    if (!rule) continue;
+    const key = rule.from.toLocaleLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    rules.push(rule);
+    if (rules.length >= 500) break;
+  }
+  return rules;
+}
+
+function formatGlossary(rules) {
+  return normalizeGlossary(rules)
+    .map((rule) => `${rule.from} => ${rule.to}`)
+    .join("\n");
+}
+
+function glossaryToMarkdown(rules) {
+  const rows = normalizeGlossary(rules);
+  return [
+    "# 声笺术语词典",
+    "",
+    "每行一条术语替换规则，箭头左侧写原词，右侧写正确写法。",
+    "",
+    ...rows.map((rule) => `- ${rule.from} => ${rule.to}`),
+    ""
+  ].join("\n");
+}
+
+function applyGlossary(text, glossary) {
+  const source = String(text ?? "");
+  const rules = normalizeGlossary(glossary).sort((left, right) => right.from.length - left.from.length);
+  if (!source || !rules.length) return source;
+  const replacements = new Map(rules.map((rule) => [rule.from, rule.to]));
+  const pattern = new RegExp(
+    [...replacements.keys()]
+      .map((value) => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))
+      .join("|"),
+    "g"
+  );
+  return source.replace(pattern, (match) => replacements.get(match) ?? match);
+}
+
+function sanitizePathPart(value, fallback = "未命名") {
+  const sanitized = sanitizeFileName(String(value ?? "").replace(/[/\\]+/g, " "), fallback);
+  return sanitized || fallback;
+}
+
+function renderNamingTemplate(template, context = {}) {
+  const date = context.date instanceof Date ? context.date : new Date(context.date || Date.now());
+  const title = sanitizePathPart(context.title, "录音");
+  const id = sanitizePathPart(context.id, makeRecordingId(date));
+  const source = sanitizePathPart(context.source || "microphone", "microphone");
+  const values = {
+    date: formatDateYmd(date),
+    time: formatTimeHms(date),
+    compactTime: `${pad(date.getHours())}${pad(date.getMinutes())}${pad(date.getSeconds())}`,
+    title,
+    id,
+    source
+  };
+  const templateText = String(template || "")
+    .replace(/\\/g, "/")
+    .replace(/\{\{\s*(date|time|compactTime|title|id|source)\s*\}\}/gi, (_, key) => {
+      const found = Object.keys(values).find((name) => name.toLowerCase() === key.toLowerCase());
+      return found ? values[found] : "";
+    });
+  const parts = templateText
+    .split("/")
+    .map((part) => sanitizePathPart(part, ""))
+    .filter(Boolean);
+  return parts.join("/");
+}
+
+function recordingAudioPathForSettings(settings, date, id, extension, title = "", source = "") {
+  const normalizedExtension = String(extension || "webm").replace(/^\./, "").toLowerCase();
+  const template =
+    String(settings?.audioNamingTemplate || "").trim() ||
+    BASE_DEFAULT_SETTINGS.audioNamingTemplate;
+  const relative = renderNamingTemplate(template, { date, id, title, source });
+  const withExtension = `${relative.replace(/\.(?:mp3|m4a|wav|webm|ogg|oga|flac|aac|mp4|mov|m4v|mkv|avi|wmv)$/i, "")}.${normalizedExtension}`;
+  return joinVaultPath(settings?.audioFolder || BASE_DEFAULT_SETTINGS.audioFolder, withExtension);
+}
+
+function recordingNotePathForSettings(settings, date, title = "", id = "") {
+  if (String(settings?.noteWriteMode || "daily") !== "perRecording") {
+    return recordingNotePath(
+      settings?.noteFolder || BASE_DEFAULT_SETTINGS.noteFolder,
+      date
+    );
+  }
+  const template =
+    String(settings?.noteNamingTemplate || "").trim() ||
+    BASE_DEFAULT_SETTINGS.noteNamingTemplate;
+  const relative = renderNamingTemplate(template, { date, title, id }).replace(/\.md$/i, "");
+  return joinVaultPath(
+    settings?.noteFolder || BASE_DEFAULT_SETTINGS.noteFolder,
+    `${relative || sanitizePathPart(title, "录音")}.md`
+  );
+}
+
+function parseTodoItems(text) {
+  const seen = new Set();
+  const todos = [];
+  for (const line of String(text ?? "").replace(/\r\n?/g, "\n").split("\n")) {
+    const match = /^\s*(?:[-*+]|\d+[.)])\s+\[([ xX])\]\s+(.+?)\s*$/.exec(line);
+    if (!match) continue;
+    const textValue = match[2].replace(/\s+/g, " ").trim();
+    if (!textValue) continue;
+    const key = textValue.toLocaleLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    todos.push({ text: textValue, checked: match[1].toLowerCase() === "x" });
+  }
+  return todos;
+}
+
+function extractLooseTodoItems(text) {
+  const lines = String(text ?? "").replace(/\r\n?/g, "\n").split("\n");
+  const candidates = [];
+  let inTodoSection = false;
+  for (const original of lines) {
+    const line = original.trim();
+    if (/^#{1,6}\s+/.test(line)) {
+      inTodoSection = /待办|行动项|下一步|todo|action item/i.test(line);
+      continue;
+    }
+    const explicit = /^(?:待办|TODO|行动项|下一步)[:：]\s*(.+)$/i.exec(line);
+    if (explicit) {
+      candidates.push(parseTodoItems(explicit[1])[0] || explicit[1]);
+      continue;
+    }
+    if (!inTodoSection) continue;
+    if (!line || /^\|/.test(line) || /^[-*_]{3,}$/.test(line)) continue;
+    const checkbox = parseTodoItems(line)[0];
+    if (checkbox) {
+      candidates.push(checkbox);
+      continue;
+    }
+    const cleaned = line.replace(/^(?:[-*+]|\d+[.)])\s*/, "").trim();
+    if (cleaned) candidates.push(cleaned);
+  }
+  return normalizeTodoItems(candidates);
+}
+
+function normalizeTodoItems(items) {
+  return parseTodoItems(
+    (Array.isArray(items) ? items : [])
+      .map((item) =>
+        typeof item === "string"
+          ? `- [ ] ${item}`
+          : `- [${item?.checked ? "x" : " "}] ${item?.text || item?.content || ""}`
+      )
+      .join("\n")
+  );
+}
+
+function renderTodoItems(items) {
+  return normalizeTodoItems(items)
+    .map((item) => `- [${item.checked ? "x" : " "}] ${item.text}`)
+    .join("\n");
+}
+
+function todoBlockForItem(item) {
+  if (!item?.id || item.summaryOwner === false) return "";
+  const todos = normalizeTodoItems(item.todos);
+  if (!todos.length) return "";
+  return [
+    `<!-- voice-inbox-todo:${item.id}:start -->`,
+    `## ${sanitizeFileName(item.title, "录音")}`,
+    "",
+    renderTodoItems(todos),
+    `<!-- voice-inbox-todo:${item.id}:end -->`
+  ].join("\n");
+}
+
+function replaceTodoBlock(noteText, item) {
+  const source = String(noteText || "");
+  const block = todoBlockForItem(item);
+  const start = `<!-- voice-inbox-todo:${item.id}:start -->`;
+  const end = `<!-- voice-inbox-todo:${item.id}:end -->`;
+  const startIndex = source.indexOf(start);
+  const endIndex = source.indexOf(end, Math.max(0, startIndex));
+  if (!block) {
+    return removeMarkedBlock(source, start, end);
+  }
+  if (startIndex >= 0 && endIndex >= startIndex) {
+    return `${source.slice(0, startIndex)}${block}${source.slice(endIndex + end.length)}`;
+  }
+  const prefix = source.trimEnd();
+  return prefix ? `${prefix}\n\n${block}\n` : `${block}\n`;
+}
+
+function removeMarkedBlock(source, start, end) {
+  const text = String(source || "");
+  const startIndex = text.indexOf(start);
+  if (startIndex < 0) return text;
+  const endIndex = text.indexOf(end, startIndex);
+  if (endIndex < 0) return text;
+  const before = text.slice(0, startIndex).replace(/\n+$/g, "");
+  const after = text.slice(endIndex + end.length).replace(/^\n+/g, "");
+  if (before && after) return `${before}\n\n${after}`;
+  if (before) return `${before}\n`;
+  return after;
+}
+
+function removeTodoBlock(noteText, itemId) {
+  return removeMarkedBlock(
+    noteText,
+    `<!-- voice-inbox-todo:${itemId}:start -->`,
+    `<!-- voice-inbox-todo:${itemId}:end -->`
+  );
+}
+
+function initialTodoNote() {
+  return ["# 声笺待办", "", "由声笺从会议纪要中自动汇集。", ""].join("\n");
+}
+
+function queueItemTemplateValues(item) {
+  const date = new Date(item.createdAt || Date.now());
+  const rawTranscript = itemTranscript(item);
+  const rawPolished = normalizeTranscriptText(item.polishedText || "");
+  const summary =
+    item.summaryOwner === false ? "" : normalizeTranscriptText(item.meetingSummary || "");
+  const speakers = normalizeTranscriptText(item.speakerTranscript || "");
+  const todos = renderTodoItems(item.todos);
+  const audio = item.audioDeleted ? "_录音文件已删除。_" : `![[${item.audioPath}]]`;
+  return {
+    title: sanitizeFileName(item.title, "录音").replace(/\n/g, " "),
+    date: formatDateYmd(date),
+    time: formatTimeHms(date),
+    datetime: formatDisplayDateTime(date),
+    audio,
+    audioPath: item.audioPath || "",
+    transcript: rawTranscript,
+    polished: rawPolished,
+    summary,
+    speakers,
+    todos,
+    tags: Array.isArray(item.tags) ? item.tags.join("、") : "",
+    duration: Number(item.durationMs) > 0 ? formatDurationMs(item.durationMs) : "",
+    source: item.source || "",
+    status: item.textDeleted ? "文本已删除" : statusLabel(item.status)
+  };
+}
+
+function renderRecordingNoteTemplate(template, item) {
+  const values = queueItemTemplateValues(item);
+  return String(template || "").replace(
+    /\{\{\s*(title|date|time|datetime|audio|audioPath|transcript|polished|summary|speakers|todos|tags|duration|source|status)\s*\}\}/gi,
+    (_, key) => {
+      const found = Object.keys(values).find((name) => name.toLowerCase() === key.toLowerCase());
+      return found ? String(values[found] ?? "") : "";
+    }
   );
 }
 
@@ -881,6 +1227,12 @@ function clearQueueItemTranscript(item) {
   item.meetingSummary = "";
   item.summaryStatus = "idle";
   item.summaryError = "";
+  item.speakerTranscript = "";
+  item.speakerSegments = [];
+  item.speakerStatus = "idle";
+  item.speakerError = "";
+  item.speakerCount = 0;
+  item.todos = [];
   item.status = "done";
   item.error = "";
   item.textDeleted = true;
@@ -891,6 +1243,261 @@ function markQueueItemAudioDeleted(item) {
   if (!item || typeof item !== "object") return item;
   item.audioDeleted = true;
   return item;
+}
+
+function normalizeFeatureVector(features) {
+  const vector = Array.isArray(features) ? features.map(Number) : [];
+  if (!vector.length || vector.some((value) => !Number.isFinite(value))) return null;
+  const magnitude = Math.sqrt(vector.reduce((sum, value) => sum + value * value, 0));
+  return magnitude > 0 ? vector.map((value) => value / magnitude) : null;
+}
+
+function standardizeFeatureVectors(frames) {
+  const vectors = frames.map((frame) => frame.features);
+  if (!vectors.length) return [];
+  const dimension = vectors[0].length;
+  const means = Array(dimension).fill(0);
+  const deviations = Array(dimension).fill(0);
+  for (const vector of vectors) {
+    for (let index = 0; index < dimension; index += 1) means[index] += vector[index];
+  }
+  for (let index = 0; index < dimension; index += 1) means[index] /= vectors.length;
+  for (const vector of vectors) {
+    for (let index = 0; index < dimension; index += 1) {
+      const delta = vector[index] - means[index];
+      deviations[index] += delta * delta;
+    }
+  }
+  for (let index = 0; index < dimension; index += 1) {
+    deviations[index] = Math.sqrt(deviations[index] / Math.max(1, vectors.length)) || 1;
+  }
+  return vectors.map((vector) => {
+    const normalized = normalizeFeatureVector(
+      vector.map((value, index) => (value - means[index]) / deviations[index])
+    );
+    return normalized || Array(dimension).fill(0);
+  });
+}
+
+function cosineDistance(left, right) {
+  let dot = 0;
+  for (let index = 0; index < left.length; index += 1) dot += left[index] * right[index];
+  return Math.max(0, 1 - dot);
+}
+
+function kMeansSpeakerClusters(vectors, count) {
+  if (!vectors.length || count <= 0) return [];
+  if (count === 1) return vectors.map(() => 0);
+  const centers = [vectors[0]];
+  while (centers.length < Math.min(count, vectors.length)) {
+    let next = vectors[0];
+    let nextDistance = -1;
+    for (const vector of vectors) {
+      const distance = Math.min(...centers.map((center) => cosineDistance(vector, center)));
+      if (distance > nextDistance) {
+        nextDistance = distance;
+        next = vector;
+      }
+    }
+    centers.push(next);
+  }
+  let labels = vectors.map(() => 0);
+  for (let iteration = 0; iteration < 12; iteration += 1) {
+    const nextLabels = vectors.map((vector) => {
+      let nearest = 0;
+      let nearestDistance = Number.POSITIVE_INFINITY;
+      centers.forEach((center, index) => {
+        const distance = cosineDistance(vector, center);
+        if (distance < nearestDistance) {
+          nearestDistance = distance;
+          nearest = index;
+        }
+      });
+      return nearest;
+    });
+    if (nextLabels.every((label, index) => label === labels[index])) break;
+    labels = nextLabels;
+    for (let cluster = 0; cluster < centers.length; cluster += 1) {
+      const members = vectors.filter((_, index) => labels[index] === cluster);
+      if (!members.length) continue;
+      const summed = Array(vectors[0].length).fill(0);
+      for (const member of members) {
+        for (let index = 0; index < summed.length; index += 1) summed[index] += member[index];
+      }
+      centers[cluster] = normalizeFeatureVector(summed) || centers[cluster];
+    }
+  }
+  return labels;
+}
+
+function silhouetteForLabels(vectors, labels) {
+  if (!vectors.length) return 0;
+  const clusters = new Set(labels);
+  if (clusters.size < 2) return 0;
+  const step = Math.max(1, Math.ceil(vectors.length / 240));
+  let total = 0;
+  let samples = 0;
+  for (let index = 0; index < vectors.length; index += step) {
+    const own = labels[index];
+    const sums = new Map();
+    const counts = new Map();
+    for (let other = 0; other < vectors.length; other += 1) {
+      if (other === index) continue;
+      const label = labels[other];
+      sums.set(label, (sums.get(label) || 0) + cosineDistance(vectors[index], vectors[other]));
+      counts.set(label, (counts.get(label) || 0) + 1);
+    }
+    const ownCount = counts.get(own) || 0;
+    const a = ownCount ? sums.get(own) / ownCount : 0;
+    let b = Number.POSITIVE_INFINITY;
+    for (const label of clusters) {
+      if (label === own) continue;
+      const count = counts.get(label) || 0;
+      if (count) b = Math.min(b, sums.get(label) / count);
+    }
+    if (!Number.isFinite(b)) continue;
+    total += (b - a) / Math.max(a, b, 1e-9);
+    samples += 1;
+  }
+  return samples ? total / samples : 0;
+}
+
+function clusterSpeakerFrames(frames, options = {}) {
+  const input = (Array.isArray(frames) ? frames : [])
+    .filter(
+      (frame) =>
+        frame &&
+        Number.isFinite(Number(frame.start)) &&
+        Number.isFinite(Number(frame.end)) &&
+        normalizeFeatureVector(frame.features)
+    )
+    .map((frame) => ({
+      start: Number(frame.start),
+      end: Number(frame.end),
+      features: normalizeFeatureVector(frame.features)
+    }));
+  if (!input.length) return [];
+  const maximum = clampInteger(Number(options.maxSpeakers), 2, 8, 4);
+  const fixed = clampInteger(Number(options.speakerCount), 0, maximum, 0);
+  const vectors = standardizeFeatureVectors(input);
+  if (fixed === 1 || vectors.length < 2) {
+    return input.map((frame) => ({ start: frame.start, end: frame.end, speaker: 1 }));
+  }
+  let bestLabels = vectors.map(() => 0);
+  let bestCount = 1;
+  let bestScore = 0;
+  if (fixed >= 2) {
+    bestLabels = kMeansSpeakerClusters(vectors, Math.min(fixed, vectors.length));
+    bestCount = Math.max(...bestLabels) + 1;
+  } else {
+    for (let count = 2; count <= Math.min(maximum, vectors.length); count += 1) {
+      const labels = kMeansSpeakerClusters(vectors, count);
+      const score = silhouetteForLabels(vectors, labels) - count * 0.008;
+      if (score > bestScore) {
+        bestScore = score;
+        bestLabels = labels;
+        bestCount = Math.max(...labels) + 1;
+      }
+    }
+    if (bestScore < 0.12) {
+      bestLabels = vectors.map(() => 0);
+      bestCount = 1;
+    }
+  }
+  const firstAppearance = new Map();
+  let nextSpeaker = 1;
+  const labeled = input.map((frame, index) => {
+    const cluster = bestLabels[index] ?? 0;
+    if (!firstAppearance.has(cluster)) firstAppearance.set(cluster, nextSpeaker++);
+    return { start: frame.start, end: frame.end, speaker: firstAppearance.get(cluster) };
+  });
+  const turns = [];
+  for (const frame of labeled) {
+    const previous = turns[turns.length - 1];
+    if (previous && previous.speaker === frame.speaker && frame.start - previous.end <= 1.8) {
+      previous.end = Math.max(previous.end, frame.end);
+    } else {
+      turns.push({ ...frame });
+    }
+  }
+  return turns;
+}
+
+function splitTranscriptForTurns(text) {
+  const source = String(text ?? "").replace(/\r\n?/g, "\n").trim();
+  if (!source) return [];
+  const chunks = source.match(/[^。！？!?；;,\n]+[。！？!?；;,\n]?/g) || [];
+  const units = chunks.map((chunk) => chunk.trim()).filter(Boolean);
+  if (units.length > 1) return units;
+  const raw = units[0] || source;
+  const maximum = 220;
+  const pieces = [];
+  for (let index = 0; index < raw.length; index += maximum) {
+    pieces.push(raw.slice(index, index + maximum));
+  }
+  return pieces;
+}
+
+function buildSpeakerTranscript(text, turns) {
+  const source = normalizeTranscriptText(text || "");
+  if (!source) return "";
+  const segments = (Array.isArray(turns) ? turns : []).filter(
+    (turn) =>
+      turn &&
+      Number.isFinite(Number(turn.start)) &&
+      Number.isFinite(Number(turn.end)) &&
+      Number(turn.end) > Number(turn.start)
+  );
+  if (!segments.length) return source;
+  const units = splitTranscriptForTurns(source);
+  if (!units.length) return source;
+  const totalDuration = segments.reduce(
+    (sum, segment) => sum + Math.max(0.1, Number(segment.end) - Number(segment.start)),
+    0
+  );
+  const totalChars = units.reduce((sum, unit) => sum + unit.length, 0);
+  let characterCursor = 0;
+  const grouped = [];
+  for (const segment of segments) {
+    const ratio = Math.max(0.1, Number(segment.end) - Number(segment.start)) / totalDuration;
+    const targetChars = Math.max(1, Math.round(totalChars * ratio));
+    const parts = [];
+    let consumed = 0;
+    while (characterCursor < units.length) {
+      const unit = units[characterCursor++];
+      if (
+        parts.length &&
+        Math.abs(consumed + unit.length - targetChars) > Math.abs(consumed - targetChars)
+      ) {
+        characterCursor -= 1;
+        break;
+      }
+      parts.push(unit);
+      consumed += unit.length;
+    }
+    if (!parts.length) continue;
+    const speaker = Math.max(1, Math.round(Number(segment.speaker) || 1));
+    const content = parts.join(" ").replace(/\s+([。！？!?；;，,])/g, "$1");
+    const previous = grouped[grouped.length - 1];
+    if (previous && previous.speaker === speaker) {
+      previous.content += content;
+      previous.end = Math.max(previous.end, segment.end);
+    } else {
+    grouped.push({ speaker, content, start: segment.start, end: segment.end });
+    }
+  }
+  if (characterCursor < units.length && grouped.length) {
+    grouped[grouped.length - 1].content += units.slice(characterCursor).join(" ");
+  }
+  return grouped
+    .filter((entry) => entry.content.trim())
+    .map((entry) => {
+      const startTime = formatDurationMs(Math.max(0, Math.round(Number(entry.start) * 1000))) || "00:00";
+      const endTime =
+        formatDurationMs(Math.max(0, Math.round(Number(entry.end) * 1000))) || startTime;
+      return `[${startTime}–${endTime}] 说话人 ${entry.speaker}：${entry.content.trim()}`;
+    })
+    .join("\n\n");
 }
 
 const STANDARD_SPEAKER_LABEL_RE = /^(?:说话人|speaker)\s*\d+$/i;
@@ -996,9 +1603,17 @@ function renameSpeakerLabelAt(text, occurrenceIndex, toLabel, knownLabels = []) 
   return { text: changed ? next : source, changed, fromLabel: previousLabel };
 }
 
-function markdownForQueueItem(item) {
+function markdownForQueueItem(item, options = {}) {
   const markerStart = `<!-- voice-inbox:${item.id}:start -->`;
   const markerEnd = `<!-- voice-inbox:${item.id}:end -->`;
+  const customTemplate = String(options.template || "").trim();
+  if (customTemplate) {
+    return [
+      markerStart,
+      renderRecordingNoteTemplate(customTemplate, item).trim(),
+      markerEnd
+    ].join("\n");
+  }
   const title = sanitizeFileName(item.title, "录音").replace(/\n/g, " ");
   const lines = [
     markerStart,
@@ -1028,6 +1643,14 @@ function markdownForQueueItem(item) {
     const rawTranscript = itemTranscript(item);
     const polishedText = normalizeTranscriptText(item.polishedText || "");
     lines.push("### 转写内容", "", rawTranscript || "_（服务返回了空文本）_");
+    if (item.speakerTranscript) {
+      lines.push(
+        "",
+        "### 话者识别",
+        "",
+        normalizeTranscriptText(item.speakerTranscript)
+      );
+    }
     if (polishedText) {
       lines.push("", "### AI 润色", "", polishedText);
     }
@@ -1040,6 +1663,9 @@ function markdownForQueueItem(item) {
     }
     if (item.meetingSummary && item.summaryOwner !== false) {
       lines.push("", "### 会议纪要", "", normalizeTranscriptText(item.meetingSummary));
+    }
+    if (item.summaryOwner !== false && normalizeTodoItems(item.todos).length) {
+      lines.push("", "### 待办事项", "", renderTodoItems(item.todos));
     }
     if (item.summaryStatus === "failed" && item.summaryError && item.summaryOwner !== false) {
       lines.push(
@@ -1059,8 +1685,8 @@ function markdownForQueueItem(item) {
   return lines.join("\n");
 }
 
-function replaceQueueItemMarkdown(noteText, item) {
-  const block = markdownForQueueItem(item);
+function replaceQueueItemMarkdown(noteText, item, options = {}) {
+  const block = markdownForQueueItem(item, options);
   const start = `<!-- voice-inbox:${item.id}:start -->`;
   const end = `<!-- voice-inbox:${item.id}:end -->`;
   const source = String(noteText || "");
@@ -1103,7 +1729,22 @@ function initialDailyNote(date = new Date()) {
 }
 
 function audioExtensions() {
-  return new Set(["mp3", "m4a", "wav", "webm", "ogg", "oga", "flac", "aac", "mp4", "mov"]);
+  return new Set([
+    "mp3",
+    "m4a",
+    "wav",
+    "webm",
+    "ogg",
+    "oga",
+    "flac",
+    "aac",
+    "mp4",
+    "mov",
+    "m4v",
+    "mkv",
+    "avi",
+    "wmv"
+  ]);
 }
 
 function isAudioPath(path) {
@@ -1123,6 +1764,8 @@ module.exports = {
   providerConfig,
   migrateSettings,
   providerSignature,
+  clampInteger,
+  normalizeRecordingSource,
   formatDateYmd,
   formatTimeHms,
   formatCompactTime,
@@ -1143,6 +1786,23 @@ module.exports = {
   makeRecordingId,
   recordingAudioPath,
   recordingNotePath,
+  recordingAudioPathForSettings,
+  recordingNotePathForSettings,
+  normalizeGlossary,
+  formatGlossary,
+  glossaryToMarkdown,
+  applyGlossary,
+  renderNamingTemplate,
+  parseTodoItems,
+  extractLooseTodoItems,
+  normalizeTodoItems,
+  renderTodoItems,
+  todoBlockForItem,
+  replaceTodoBlock,
+  removeTodoBlock,
+  initialTodoNote,
+  queueItemTemplateValues,
+  renderRecordingNoteTemplate,
   normalizeOpenAIEndpoint,
   normalizeChatEndpoint,
   normalizeTranscriptionEndpoint,
@@ -1164,6 +1824,8 @@ module.exports = {
   polishedSpeakerNames,
   renameSpeakerEverywhere,
   renameSpeakerLabelAt,
+  clusterSpeakerFrames,
+  buildSpeakerTranscript,
   markdownForQueueItem,
   replaceQueueItemMarkdown,
   removeQueueItemMarkdown,

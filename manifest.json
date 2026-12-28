@@ -1,7 +1,7 @@
 {
   "id": "voice-inbox",
   "name": "声笺 Voice Inbox",
-  "version": "0.3.26",
+  "version": "0.4.2",
   "minAppVersion": "1.8.0",
   "description": "本地优先的录音、长音频分段转写与 Obsidian 笔记队列，无授权码和时长门槛。",
   "author": "lhz692",

@@ -1,6 +1,6 @@
 {
   "name": "voice-inbox",
-  "version": "0.3.26",
+  "version": "0.4.2",
   "private": true,
   "description": "Obsidian 声笺：本地优先录音、实时转写、AI 润色与会议纪要插件。",
   "author": "lhz692",
