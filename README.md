@@ -28,7 +28,7 @@
 | --- | --- | --- |
 | [BRAT](#方式一brat当前推荐) | 支持 | 当前推荐，安装后从 GitHub Releases 检查更新 |
 | [手动安装](#方式二手动安装github-releases) | 手动 | 不依赖额外插件，适合离线或指定版本 |
-| Obsidian 社区插件商店 | 支持 | 官方商店上架后可直接搜索安装 |
+| [Obsidian 社区插件目录](#方式三obsidian-社区插件目录待上架) | 支持 | 审核通过后可直接搜索安装 |
 
 ### 方式一：BRAT（当前推荐）
 
@@ -65,9 +65,11 @@ BRAT 可以直接读取本仓库的 GitHub Releases，并在新版本发布后�
 
 Release 中还会提供 `versions.json` 和 `SHA256SUMS`；前者供更新系统识别兼容版本，后者用于校验下载文件。
 
-### 方式三：Obsidian 社区插件商店
+### 方式三：Obsidian 社区插件目录（待上架）
 
-社区插件商店要求公开源码、规范版本号和包含发布文件的 GitHub Release。本仓库已按这些要求准备；在官方审核收录前，暂不能在“浏览”中直接搜索。正式上架后，可在“设置 → 第三方插件 → 浏览”中搜索 **声笺 Voice Inbox** 安装。
+Obsidian 目前要求插件作者本人通过 [community.obsidian.md](https://community.obsidian.md) 登录、连接 GitHub 仓库、选择开源许可证并提交审核。声笺尚未完成社区目录提交，因此当前还不能在“浏览”中直接搜索。
+
+审核收录后，可在“设置 → 第三方插件 → 浏览”中搜索 **声笺 Voice Inbox** 并直接安装；之后有新版本发布时，Obsidian 会读取本仓库的 GitHub Release 完成更新。
 
 ## 配置转写服务
 
