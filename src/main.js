@@ -1,0 +1,6264 @@
+"use strict";
+
+const {
+  Plugin,
+  ItemView,
+  PluginSettingTab,
+  Setting,
+  Notice,
+  TFile,
+  requestUrl,
+  normalizePath,
+  setIcon
+} = require("obsidian");
+const core = require("../core.js");
+
+const VIEW_TYPE = "voice-inbox-view";
+const LIST_VIEW_TYPE = "voice-inbox-list-view";
+const AUDIO_EXTENSIONS = new Set(["mp3", "m4a", "wav", "webm", "ogg", "oga", "flac", "aac", "mp4", "mov"]);
+const MIME_BY_EXTENSION = {
+  mp3: "audio/mpeg",
+  m4a: "audio/mp4",
+  wav: "audio/wav",
+  webm: "audio/webm",
+  ogg: "audio/ogg",
+  oga: "audio/ogg",
+  flac: "audio/flac",
+  aac: "audio/aac",
+  mp4: "audio/mp4",
+  mov: "audio/quicktime"
+};
+
+const PROVIDER_FIELD_META = {
+  baseUrl: {
+    label: "服务 URL",
+    description: "填写服务根地址、/v1 地址或完整转写接口地址。",
+    placeholder: "https://api.example.com/v1"
+  },
+  endpoint: {
+    label: "服务 Endpoint",
+    description: "可填服务根地址、/v1 地址或完整 /audio/transcriptions 地址。",
+    placeholder: "http://127.0.0.1:8000/v1"
+  },
+  apiKey: {
+    label: "API Key",
+    description: "仅保存在本机插件配置中。",
+    placeholder: "填写服务商 API Key",
+    secret: true
+  },
+  model: {
+    label: "模型",
+    description: "填写服务商控制台中开通的转写模型名称。",
+    placeholder: "填写模型名称"
+  },
+  language: {
+    label: "识别语言",
+    description: "可填 zh、zh-CN、en 或 auto；留空时由服务自动判断。",
+    placeholder: "zh"
+  },
+  prompt: {
+    label: "提示词",
+    description: "可选，用于补充人名、术语或上下文。",
+    placeholder: "例如：Obsidian、TaskNotes、Carrot Home",
+    multiline: true
+  },
+  billingMode: {
+    label: "计费方式",
+    description: "选择 Token Plan 或按量付费地址；仍可在下方手动修改 Base URL。",
+    type: "select",
+    options: [
+      ["tokenPlan", "订阅 Token Plan"],
+      ["payg", "按量付费（Zen）"]
+    ]
+  },
+  accountId: {
+    label: "Cloudflare Account ID",
+    description: "在 Cloudflare 控制台右侧栏可找到 32 位 Account ID。",
+    placeholder: "32 位 Account ID"
+  },
+  secretId: {
+    label: "SecretId",
+    description: "腾讯云访问管理中的 API 密钥 SecretId。",
+    placeholder: "AKID..."
+  },
+  secretKey: {
+    label: "SecretKey",
+    description: "腾讯云访问管理中的 API 密钥 SecretKey。",
+    placeholder: "填写 SecretKey",
+    secret: true
+  },
+  region: {
+    label: "地域",
+    description: "腾讯云 ASR 地域，例如 ap-shanghai、ap-beijing、ap-guangzhou。",
+    placeholder: "ap-shanghai"
+  },
+  engineModelType: {
+    label: "EngineModelType",
+    description: "腾讯云识别引擎，例如 16k_zh、16k_zh_en_meeting、16k_en。",
+    placeholder: "16k_zh"
+  },
+  channelNum: {
+    label: "声道数",
+    description: "单声道填 1，双声道填 2；双声道需使用匹配的引擎。",
+    type: "select",
+    options: [
+      ["1", "1（单声道）"],
+      ["2", "2（双声道）"]
+    ]
+  },
+  languageHints: {
+    label: "Language Hints",
+    description: "可选，用逗号分隔语言提示，例如 zh,en。",
+    placeholder: "zh,en"
+  },
+  vocabularyId: {
+    label: "Vocabulary ID",
+    description: "可选，填写阿里云百炼热词词表的 ID。",
+    placeholder: "vocab-..."
+  },
+  resourceId: {
+    label: "Resource ID",
+    description: "豆包语音识别 Flash 常用的资源 ID 为 volc.bigasr.auc_turbo。",
+    placeholder: "volc.bigasr.auc_turbo"
+  },
+  modelName: {
+    label: "模型标识",
+    description: "可选，记录豆包接口的模型标识；默认 bigmodel。",
+    placeholder: "bigmodel"
+  },
+  subscriptionKey: {
+    label: "Subscription Key",
+    description: "Azure 语音资源的订阅密钥。",
+    placeholder: "粘贴 Azure 订阅密钥",
+    secret: true
+  },
+  locales: {
+    label: "识别语言",
+    description: "填写一个 Azure locale，例如 zh-CN、en-US。",
+    placeholder: "zh-CN"
+  },
+  accessToken: {
+    label: "Access Token",
+    description: "可与 Service Account JSON 二选一；临时令牌过期后需更新。",
+    placeholder: "ya29....",
+    secret: true
+  },
+  serviceAccountJson: {
+    label: "Service Account JSON",
+    description: "可选。粘贴服务账号 JSON，插件会本地签名并自动换取短期 Token。",
+    placeholder: "{\"type\":\"service_account\", ...}",
+    multiline: true
+  },
+  quotaProjectId: {
+    label: "Quota Project ID",
+    description: "可选，部分 Google Cloud 项目需要作为配额项目传入。",
+    placeholder: "my-project-id"
+  },
+  languageCode: {
+    label: "语言代码",
+    description: "Google Speech-to-Text 的 BCP-47 语言代码。",
+    placeholder: "zh-CN"
+  },
+  enableAutomaticPunctuation: {
+    label: "自动标点",
+    description: "启用 Cloud Speech-to-Text 自动标点。",
+    type: "toggle"
+  },
+  audioChannelCount: {
+    label: "音频声道数",
+    description: "与发送音频的声道数量保持一致。",
+    type: "select",
+    options: [
+      ["1", "1（单声道）"],
+      ["2", "2（双声道）"]
+    ]
+  },
+  sidecarPath: {
+    label: "whisper.cpp 可执行文件",
+    description: "本机 whisper-cli 或 whisper.cpp 可执行文件的绝对路径。",
+    placeholder: "/opt/homebrew/bin/whisper-cli"
+  },
+  modelId: {
+    label: "GGML 模型文件",
+    description: "本机 whisper.cpp 模型文件的绝对路径，例如 ggml-large-v3-turbo.bin。",
+    placeholder: "/Users/.../ggml-large-v3-turbo.bin"
+  }
+};
+
+const XIAOMI_BASE_URLS = {
+  tokenPlan: "https://token-plan-cn.xiaomimimo.com/v1",
+  payg: "https://api.xiaomimimo.com/v1"
+};
+
+const MAGPIE_DEFAULT_BASE_URL = "http://127.0.0.1:3425/v1";
+
+const TEXT_AI_PRESETS = {
+  magpie: {
+    label: "Magpie（本机网关）",
+    baseUrl: MAGPIE_DEFAULT_BASE_URL,
+    model: "workbuddy/glm-5.3-flash"
+  },
+  siliconflow: {
+    label: "硅基流动",
+    baseUrl: "https://api.siliconflow.cn/v1",
+    model: "Qwen/Qwen2.5-7B-Instruct"
+  },
+  openai: {
+    label: "OpenAI 官方",
+    baseUrl: "https://api.openai.com/v1",
+    model: "gpt-4.1-mini"
+  },
+  qwen: {
+    label: "阿里云百炼（OpenAI 兼容）",
+    baseUrl: "https://dashscope.aliyuncs.com/compatible-mode/v1",
+    model: "qwen-plus"
+  },
+  deepseek: {
+    label: "DeepSeek",
+    baseUrl: "https://api.deepseek.com/v1",
+    model: "deepseek-chat"
+  },
+  doubao: {
+    label: "豆包（火山方舟）",
+    baseUrl: "https://ark.cn-beijing.volces.com/api/v3",
+    model: ""
+  },
+  ollama: {
+    label: "本地 Ollama",
+    baseUrl: "http://127.0.0.1:11434/v1",
+    model: "qwen2.5"
+  },
+  custom: {
+    label: "自定义 OpenAI 兼容服务",
+    baseUrl: "",
+    model: ""
+  }
+};
+
+const POLISH_SYSTEM_PROMPT = [
+  "你是一名忠实的语音转写编辑。",
+  "请整理用户提供的原始转写文本：修正标点和断句，删除明显口头禅、重复和无效停顿，按语义合理分段。",
+  "必须保留原意、事实、数字、时间、人名、机构名和说话顺序；不得总结成纪要，不得补充原文没有的信息。",
+  "润色时同时区分说话人：根据上下文和对话轮次推断不同发言人，用「说话人 1：」「说话人 2：」这样的标签标注，每段发言另起一行。同一说话人保持编号稳定。",
+  "如果原文已经带有说话人标签，请沿用原有标签；无法判断时按原有顺序整理，不要臆造发言人。",
+  "保持原文语言。只输出整理后的正文，不要添加解释、标题或代码围栏。"
+].join("\n");
+
+const TITLE_SYSTEM_PROMPT = [
+  "你是一名录音标题编辑。",
+  "请根据用户提供的录音转写内容生成一个简洁、具体的标题，准确概括主题。",
+  "标题尽量控制在 6 到 18 个汉字（英文内容不超过 8 个单词），不要使用引号、书名号或结尾标点。",
+  "只输出标题本身，不要解释，不要添加“标题：”等前缀。"
+].join("\n");
+
+const MEETING_SUMMARY_SYSTEM_PROMPT = [
+  "你是一名会议纪要助手。",
+  "请仅根据用户提供的会议转写内容生成结构化 Markdown 纪要，不得编造未出现的事实。",
+  "固定包含以下部分：",
+  "## 会议概览",
+  "## 核心讨论",
+  "## 结论与决定",
+  "## 待办事项",
+  "## 风险与待确认",
+  "待办事项优先使用 Markdown 表格，列包括：负责人、事项、截止时间、依据。原文未明确的字段写“未明确”。",
+  "保持原文语言。只输出最终 Markdown 正文，不要添加解释或代码围栏。"
+].join("\n");
+
+function clamp(value, minimum, maximum) {
+  return Math.max(minimum, Math.min(maximum, value));
+}
+
+function extensionOf(path) {
+  const match = /\.([a-z0-9]+)$/i.exec(String(path || ""));
+  return match ? match[1].toLowerCase() : "";
+}
+
+function basenameOf(path) {
+  return String(path || "").split("/").pop() || "audio";
+}
+
+function filenameWithoutExtension(path) {
+  return basenameOf(path).replace(/\.[^.]+$/, "");
+}
+
+function mimeOfPath(path) {
+  return MIME_BY_EXTENSION[extensionOf(path)] || "application/octet-stream";
+}
+
+function readableError(error) {
+  if (!error) return "未知错误";
+  if (typeof error === "string") return error;
+  return String(error.message || error);
+}
+
+function cleanGeneratedTitle(raw) {
+  let title = String(raw || "").trim().split(/\r?\n/)[0] || "";
+  title = title.replace(/^#+\s*/, "").trim();
+  title = title.replace(/^(标题|录音标题|title)\s*[:：]\s*/i, "").trim();
+  title = title.replace(/^["'“”‘’「」『』《》]+|["'“”‘’「」『』《》]+$/g, "").trim();
+  title = title.replace(/[。.!！?？]+$/g, "").trim();
+  if (title.length > 40) title = `${title.slice(0, 40)}…`;
+  return title;
+}
+
+function concatBytes(chunks) {
+  const total = chunks.reduce((sum, chunk) => sum + chunk.byteLength, 0);
+  const result = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    result.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return result;
+}
+
+function arrayBufferToBase64(buffer) {
+  const bytes = buffer instanceof Uint8Array ? buffer : new Uint8Array(buffer);
+  let binary = "";
+  const chunkSize = 0x8000;
+  for (let offset = 0; offset < bytes.length; offset += chunkSize) {
+    binary += String.fromCharCode(...bytes.subarray(offset, offset + chunkSize));
+  }
+  return btoa(binary);
+}
+
+function base64UrlFromBytes(bytes) {
+  let binary = "";
+  for (const byte of bytes) binary += String.fromCharCode(byte);
+  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+}
+
+function base64UrlFromText(value) {
+  return base64UrlFromBytes(new TextEncoder().encode(String(value)));
+}
+
+function bytesFromBase64(value) {
+  const binary = atob(String(value || "").replace(/\s+/g, ""));
+  const bytes = new Uint8Array(binary.length);
+  for (let index = 0; index < binary.length; index += 1) bytes[index] = binary.charCodeAt(index);
+  return bytes;
+}
+
+function responseBodyText(response) {
+  if (typeof response.text === "string") return response.text;
+  if (response.arrayBuffer) return new TextDecoder().decode(response.arrayBuffer);
+  return "";
+}
+
+function parseJsonText(text) {
+  try {
+    return JSON.parse(String(text || ""));
+  } catch {
+    return null;
+  }
+}
+
+function compactErrorDetail(text, maximum = 600) {
+  const source = String(text || "");
+  const parsed = parseJsonText(source);
+  if (parsed && typeof parsed === "object") {
+    const candidates = [
+      parsed.message,
+      parsed.error?.message,
+      parsed.Response?.Error?.Message,
+      parsed.error_msg,
+      parsed.msg
+    ];
+    const detail = candidates.find((value) => typeof value === "string" && value.trim());
+    if (detail) return detail.trim().slice(0, maximum);
+  }
+  return source.replace(/\s+/g, " ").trim().slice(0, maximum);
+}
+
+function extractTextDeep(value, depth = 0) {
+  if (depth > 8 || value == null) return "";
+  if (typeof value === "string") return value;
+  if (Array.isArray(value)) {
+    return value
+      .map((entry) => extractTextDeep(entry, depth + 1))
+      .filter(Boolean)
+      .join("\n")
+      .trim();
+  }
+  if (typeof value !== "object") return "";
+  for (const key of [
+    "text",
+    "transcript",
+    "transcript_text",
+    "result_text",
+    "output_text",
+    "content",
+    "result",
+    "results",
+    "transcripts",
+    "sentences",
+    "utterances",
+    "candidates"
+  ]) {
+    if (Object.prototype.hasOwnProperty.call(value, key)) {
+      const text = extractTextDeep(value[key], depth + 1);
+      if (text) return text;
+    }
+  }
+  if (Array.isArray(value.parts)) return extractTextDeep(value.parts, depth + 1);
+  return "";
+}
+
+async function sha256Hex(value) {
+  const bytes = typeof value === "string" ? new TextEncoder().encode(value) : value;
+  const digest = await crypto.subtle.digest("SHA-256", bytes);
+  return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
+async function hmacSha256(keyBytes, value) {
+  const encoder = new TextEncoder();
+  const key = await crypto.subtle.importKey(
+    "raw",
+    keyBytes,
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"]
+  );
+  return new Uint8Array(await crypto.subtle.sign("HMAC", key, encoder.encode(value)));
+}
+
+function pemToArrayBuffer(pem) {
+  const base64 = String(pem || "")
+    .replace(/-----BEGIN [^-]+-----/g, "")
+    .replace(/-----END [^-]+-----/g, "")
+    .replace(/\s+/g, "");
+  return bytesFromBase64(base64).buffer;
+}
+
+async function createMultipartBody(fields, boundary) {
+  const encoder = new TextEncoder();
+  const chunks = [];
+  for (const field of fields) {
+    chunks.push(encoder.encode(`--${boundary}\r\n`));
+    if (field.blob) {
+      const filename = String(field.filename || "audio.wav").replace(/["\r\n]/g, "_");
+      const contentType = field.contentType || field.blob.type || "application/octet-stream";
+      chunks.push(
+        encoder.encode(
+          `Content-Disposition: form-data; name="${field.name}"; filename="${filename}"\r\n` +
+            `Content-Type: ${contentType}\r\n\r\n`
+        )
+      );
+      chunks.push(new Uint8Array(await field.blob.arrayBuffer()));
+      chunks.push(encoder.encode("\r\n"));
+    } else {
+      chunks.push(
+        encoder.encode(
+          `Content-Disposition: form-data; name="${field.name}"\r\n\r\n${String(field.value ?? "")}\r\n`
+        )
+      );
+    }
+  }
+  chunks.push(encoder.encode(`--${boundary}--\r\n`));
+  return concatBytes(chunks);
+}
+
+function parseTranscriptionResponse(bodyText) {
+  const text = String(bodyText || "").trim();
+  if (!text) return "";
+  try {
+    const data = JSON.parse(text);
+    if (typeof data === "string") return data;
+    if (typeof data.text === "string") return data.text;
+    if (typeof data.result === "string") return data.result;
+    if (typeof data.transcript === "string") return data.transcript;
+    if (Array.isArray(data.segments)) {
+      return data.segments
+        .map((segment) => (typeof segment === "string" ? segment : segment.text || ""))
+        .filter(Boolean)
+        .join(" ");
+    }
+  } catch {
+    return text;
+  }
+  return text;
+}
+
+async function decodeAudio(arrayBuffer) {
+  const AudioContextClass = window.AudioContext || window.webkitAudioContext;
+  if (!AudioContextClass) throw new Error("当前环境不支持 Web Audio。");
+  const context = new AudioContextClass();
+  try {
+    return await context.decodeAudioData(arrayBuffer.slice(0));
+  } finally {
+    try {
+      await context.close();
+    } catch {
+      // The decoder may already be closed after a failed decode.
+    }
+  }
+}
+
+async function measureAudioDuration(arrayBuffer) {
+  try {
+    const decoded = await decodeAudio(arrayBuffer);
+    if (Number.isFinite(decoded?.duration) && decoded.duration > 0) {
+      return Math.round(decoded.duration * 1000);
+    }
+  } catch (error) {
+    console.warn("Voice Inbox could not measure audio duration", error);
+  }
+  return 0;
+}
+
+function encodeMonoWav16k(audioBuffer, startSeconds, endSeconds, targetRate = 16000) {
+  const start = Math.max(0, Math.min(audioBuffer.duration, startSeconds));
+  const end = Math.max(start, Math.min(audioBuffer.duration, endSeconds));
+  const frameCount = Math.max(1, Math.ceil((end - start) * targetRate));
+  const channels = [];
+  for (let channel = 0; channel < audioBuffer.numberOfChannels; channel += 1) {
+    channels.push(audioBuffer.getChannelData(channel));
+  }
+  const buffer = new ArrayBuffer(44 + frameCount * 2);
+  const view = new DataView(buffer);
+  const writeText = (offset, value) => {
+    for (let index = 0; index < value.length; index += 1) view.setUint8(offset + index, value.charCodeAt(index));
+  };
+  writeText(0, "RIFF");
+  view.setUint32(4, 36 + frameCount * 2, true);
+  writeText(8, "WAVE");
+  writeText(12, "fmt ");
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true);
+  view.setUint16(22, 1, true);
+  view.setUint32(24, targetRate, true);
+  view.setUint32(28, targetRate * 2, true);
+  view.setUint16(32, 2, true);
+  view.setUint16(34, 16, true);
+  writeText(36, "data");
+  view.setUint32(40, frameCount * 2, true);
+
+  const sourceLength = audioBuffer.length;
+  const sourceRate = audioBuffer.sampleRate;
+  for (let index = 0; index < frameCount; index += 1) {
+    const time = start + index / targetRate;
+    const position = time * sourceRate;
+    const leftIndex = Math.max(0, Math.min(sourceLength - 1, Math.floor(position)));
+    const rightIndex = Math.max(0, Math.min(sourceLength - 1, leftIndex + 1));
+    const fraction = position - Math.floor(position);
+    let sample = 0;
+    for (const channel of channels) {
+      sample += channel[leftIndex] * (1 - fraction) + channel[rightIndex] * fraction;
+    }
+    sample /= Math.max(1, channels.length);
+    sample = clamp(sample, -1, 1);
+    view.setInt16(44 + index * 2, sample < 0 ? sample * 32768 : sample * 32767, true);
+  }
+  return buffer;
+}
+
+function createButton(label, onClick, options = {}) {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = `mod-cta voice-inbox-button ${options.secondary ? "voice-inbox-button-secondary" : ""}`.trim();
+  if (options.icon) {
+    const icon = document.createElement("span");
+    icon.className = "voice-inbox-button-icon";
+    setIcon(icon, options.icon);
+    button.appendChild(icon);
+  }
+  const text = document.createElement("span");
+  text.textContent = label;
+  button.appendChild(text);
+  if (options.title) button.title = options.title;
+  if (options.disabled) button.disabled = true;
+  button.addEventListener("click", onClick);
+  return button;
+}
+
+function setStyleProperty(element, name, value) {
+  if (!element?.style) return;
+  if (typeof element.style.setProperty === "function") {
+    element.style.setProperty(name, String(value));
+  } else {
+    element.style[name] = String(value);
+  }
+}
+
+function recordingLivePreviewText(recording) {
+  if (recording?.liveTranscript) return String(recording.liveTranscript);
+  if (recording?.liveTapBlocked) return "实时转写已暂停，主录音仍在继续。";
+  if (recording?.liveError) return String(recording.liveError);
+  if (recording?.livePending > 0) return "正在识别最近的语音…";
+  return "录音开始后，实时文字会每隔几秒显示在这里。";
+}
+
+function recordingLivePreviewState(recording) {
+  if (recording?.liveTapBlocked) return "实时转写已暂停";
+  if (recording?.livePending > 0) return "转写中…";
+  if (recording?.liveTranscript) return "实时更新";
+  return "等待文字";
+}
+
+class VoiceInboxPlugin extends Plugin {
+  async onload() {
+    const saved = (await this.loadData()) || {};
+    this.settings = core.migrateSettings(saved);
+    this.settings.audioFolder = core.normalizeFolder(this.settings.audioFolder) || core.DEFAULT_SETTINGS.audioFolder;
+    this.settings.noteFolder = core.normalizeFolder(this.settings.noteFolder) || core.DEFAULT_SETTINGS.noteFolder;
+    this.settings.segmentSeconds = clamp(Number(this.settings.segmentSeconds) || 270, 60, 900);
+    this.settings.overlapSeconds = clamp(Number(this.settings.overlapSeconds) || 0, 0, 15);
+    this.settings.recordingBitrate = clamp(Number(this.settings.recordingBitrate) || 128000, 48000, 320000);
+    this.settings.recentListMode = ["clips", "notes"].includes(this.settings.recentListMode)
+      ? this.settings.recentListMode
+      : "clips";
+    this.settings.recentClipTitleMode = ["heading", "filename"].includes(this.settings.recentClipTitleMode)
+      ? this.settings.recentClipTitleMode
+      : "heading";
+    this.settings.recordingDisplay = ["none", "strip", "fullscreen"].includes(this.settings.recordingDisplay)
+      ? this.settings.recordingDisplay
+      : "none";
+    this.settings.interfaceScale = clamp(Number(this.settings.interfaceScale) || 100, 80, 140);
+    this.queue = Array.isArray(saved.queue) ? saved.queue : [];
+    for (const item of this.queue) {
+      if (!item || !item.id || !item.audioPath || !item.notePath) continue;
+      if (item.status === "processing") {
+        item.status = "pending";
+        item.error = "";
+      }
+      item.segmentTexts = Array.isArray(item.segmentTexts) ? item.segmentTexts : [];
+      item.progress =
+        item.progress && typeof item.progress === "object"
+          ? { done: Number(item.progress.done) || 0, total: Number(item.progress.total) || 0 }
+          : { done: 0, total: 0 };
+      item.polishedText = typeof item.polishedText === "string" ? item.polishedText : "";
+      item.customSpeakerNames = Array.isArray(item.customSpeakerNames)
+        ? [...new Set(item.customSpeakerNames.map(core.normalizeSpeakerName).filter(Boolean))]
+        : [];
+      item.tags = core.normalizeRecordingTags(item.tags);
+      item.liveDraft = typeof item.liveDraft === "string" ? item.liveDraft : "";
+      item.audioDeleted = Boolean(item.audioDeleted);
+      item.textDeleted = Boolean(item.textDeleted);
+      item.polishStatus = item.polishStatus || "idle";
+      item.polishError = item.polishError || "";
+      item.meetingSummary = typeof item.meetingSummary === "string" ? item.meetingSummary : "";
+      item.summaryStatus = item.summaryStatus || "idle";
+      item.summaryError = item.summaryError || "";
+      if (item.summaryOwner === undefined) item.summaryOwner = true;
+      delete item.speakerText;
+      delete item.speakerStatus;
+      delete item.speakerError;
+      item.titleStatus = item.titleStatus || "idle";
+      item.titleError = item.titleError || "";
+      for (const statusKey of ["polishStatus", "summaryStatus", "titleStatus"]) {
+        if (item[statusKey] === "processing") item[statusKey] = "idle";
+      }
+      const durationMs = Number(item.durationMs);
+      item.durationMs = Number.isFinite(durationMs) && durationMs > 0 ? durationMs : 0;
+    }
+    this.recording = null;
+    this.recordingDisplayEl = null;
+    this.recordingDisplayMode = "";
+    this.processing = false;
+    this.googleTokenCache = null;
+    this.applyInterfaceScale();
+    this.durationProbed = new Set();
+    this.durationProbing = false;
+
+    this.registerView(VIEW_TYPE, (leaf) => new VoiceInboxView(leaf, this));
+    this.registerView(LIST_VIEW_TYPE, (leaf) => new VoiceInboxListView(leaf, this));
+    this.addRibbonIcon("mic", "打开声笺录音台", () => this.activateView());
+    this.addRibbonIcon("list", "打开声笺录音列表", () => this.activateListView());
+    this.addSettingTab(new VoiceInboxSettingTab(this.app, this));
+
+    this.addCommand({
+      id: "open-panel",
+      name: "打开声笺录音台",
+      callback: () => this.activateView()
+    });
+    this.addCommand({
+      id: "open-list",
+      name: "打开声笺录音列表",
+      callback: () => this.activateListView()
+    });
+    this.addCommand({
+      id: "start-recording",
+      name: "开始录音",
+      callback: () => this.startRecording()
+    });
+    this.addCommand({
+      id: "stop-recording",
+      name: "停止录音并加入转写队列",
+      callback: () => this.stopRecording()
+    });
+    this.addCommand({
+      id: "toggle-recording-display",
+      name: "显示或隐藏录音状态提示",
+      callback: () => this.toggleRecordingDisplay()
+    });
+    this.addCommand({
+      id: "queue-active-audio",
+      name: "将当前音频文件加入转写队列",
+      callback: () => this.queueActiveAudio()
+    });
+    this.addCommand({
+      id: "retry-failed",
+      name: "重试失败的转写任务",
+      callback: () => this.retryFailed()
+    });
+    this.addCommand({
+      id: "process-queue",
+      name: "立即处理转写队列",
+      callback: () => this.confirmAndProcessQueue()
+    });
+    this.addCommand({
+      id: "polish-latest",
+      name: "AI 润色最近一条完成的转写",
+      callback: () => {
+        const item = [...this.queue]
+          .filter((candidate) => candidate.status === "done" && candidate.transcript)
+          .sort((left, right) => (right.completedAt || 0) - (left.completedAt || 0))[0];
+        if (item) void this.polishItem(item);
+        else new Notice("声笺：还没有可润色的转写。");
+      }
+    });
+    this.addCommand({
+      id: "summarize-latest",
+      name: "为最近一场录音生成会议纪要",
+      callback: () => {
+        const item = [...this.queue]
+          .filter((candidate) => candidate.status === "done" && candidate.transcript)
+          .sort((left, right) => (right.completedAt || 0) - (left.completedAt || 0))[0];
+        if (item) void this.summarizeItem(item);
+        else new Notice("声笺：还没有可用于生成纪要的转写。");
+      }
+    });
+    this.addCommand({
+      id: "title-latest",
+      name: "为最近一条完成的转写生成标题",
+      callback: () => {
+        const item = [...this.queue]
+          .filter((candidate) => candidate.status === "done" && candidate.transcript)
+          .sort((left, right) => (right.completedAt || 0) - (left.completedAt || 0))[0];
+        if (item) void this.generateTitle(item);
+        else new Notice("声笺：还没有可用于生成标题的转写。");
+      }
+    });
+
+    this.app.workspace.onLayoutReady(() => {
+      this.refreshViews();
+      void this.syncQueueNoteBlocks();
+      if (this.queue.some((item) => item.status === "pending")) void this.processQueue();
+    });
+  }
+
+  onunload() {
+    if (this.recording) {
+      this.recording.finishAfterStop = true;
+      this.recording.unloading = true;
+      try {
+        if (this.recording.currentPart?.mediaRecorder?.state !== "inactive") {
+          this.recording.currentPart.mediaRecorder.stop();
+        }
+      } catch {
+        // Ignore cleanup errors.
+      }
+      for (const track of this.recording.stream.getTracks()) track.stop();
+      if (this.recording.timerId) window.clearInterval(this.recording.timerId);
+      if (this.recording.rotationTimerId) window.clearInterval(this.recording.rotationTimerId);
+      this.recording = null;
+    }
+    if (this.recordingDisplayEl) this.recordingDisplayEl.remove();
+    this.recordingDisplayEl = null;
+    this.recordingDisplayMode = "";
+  }
+
+  applyInterfaceScale() {
+    if (typeof document === "undefined" || !document.body) return;
+    const scale = clamp(Number(this.settings.interfaceScale) || 100, 80, 140) / 100;
+    document.body.style.setProperty("--voice-inbox-interface-scale", String(scale));
+  }
+
+  setRecordingDisplayDismissed(dismissed) {
+    const recording = this.recording;
+    if (!recording) return;
+    recording.displayDismissed = Boolean(dismissed);
+    this.updateRecordingDisplay();
+    for (const leaf of this.app.workspace.getLeavesOfType(VIEW_TYPE)) {
+      const view = leaf.view;
+      if (view instanceof VoiceInboxView) view.refresh();
+    }
+  }
+
+  toggleRecordingDisplay() {
+    const recording = this.recording;
+    if (!recording) {
+      new Notice("声笺：当前没有正在进行的录音。");
+      return;
+    }
+    if (this.settings.recordingDisplay === "none") {
+      new Notice("声笺：请先在设置中启用顶部横条或全屏浮窗。");
+      return;
+    }
+    this.setRecordingDisplayDismissed(!recording.displayDismissed);
+  }
+
+  applyRecordingDisplayPosition(recording) {
+    const root = this.recordingDisplayEl;
+    const position = recording?.displayPosition;
+    if (!root || !position || !root.classList.contains("is-strip")) return;
+    const panel = root.querySelector(".voice-inbox-recording-display-panel");
+    const margin = 8;
+    const width = panel?.offsetWidth || 0;
+    const height = panel?.offsetHeight || 0;
+    const left = clamp(
+      Number(position.left) || 0,
+      margin,
+      Math.max(margin, window.innerWidth - width - margin)
+    );
+    const top = clamp(
+      Number(position.top) || 0,
+      margin,
+      Math.max(margin, window.innerHeight - height - margin)
+    );
+    root.classList.add("is-positioned");
+    root.style.left = `${left}px`;
+    root.style.top = `${top}px`;
+    recording.displayPosition = { left, top };
+  }
+
+  buildRecordingDisplay(mode, recording) {
+    const root = document.createElement("div");
+    root.className = `voice-inbox-recording-display is-${mode}`;
+
+    const panel = document.createElement("div");
+    panel.className = "voice-inbox-recording-display-panel";
+
+    let dragHandle = null;
+    if (mode === "strip") {
+      dragHandle = document.createElement("button");
+      dragHandle.type = "button";
+      dragHandle.className = "voice-inbox-recording-display-grip";
+      dragHandle.dataset.action = "drag";
+      dragHandle.setAttribute("aria-label", "拖动录音状态条");
+      dragHandle.title = "拖动状态条；双击恢复顶部居中";
+      setIcon(dragHandle, "grip-vertical");
+      dragHandle.addEventListener("dblclick", (event) => {
+        event.preventDefault();
+        delete recording.displayPosition;
+        root.classList.remove("is-positioned");
+        root.style.removeProperty("left");
+        root.style.removeProperty("top");
+      });
+      dragHandle.addEventListener("pointerdown", (event) => {
+        if (event.pointerType === "mouse" && event.button !== 0) return;
+        event.preventDefault();
+        const rect = panel.getBoundingClientRect();
+        const offsetX = event.clientX - rect.left;
+        const offsetY = event.clientY - rect.top;
+        const margin = 8;
+        root.classList.add("is-dragging");
+        const move = (moveEvent) => {
+          const left = clamp(
+            moveEvent.clientX - offsetX,
+            margin,
+            Math.max(margin, window.innerWidth - rect.width - margin)
+          );
+          const top = clamp(
+            moveEvent.clientY - offsetY,
+            margin,
+            Math.max(margin, window.innerHeight - rect.height - margin)
+          );
+          root.classList.add("is-positioned");
+          root.style.left = `${left}px`;
+          root.style.top = `${top}px`;
+          recording.displayPosition = { left, top };
+        };
+        const finish = () => {
+          root.classList.remove("is-dragging");
+          window.removeEventListener("pointermove", move);
+          window.removeEventListener("pointerup", finish);
+          window.removeEventListener("pointercancel", finish);
+        };
+        window.addEventListener("pointermove", move);
+        window.addEventListener("pointerup", finish);
+        window.addEventListener("pointercancel", finish);
+      });
+    }
+
+    const info = document.createElement("div");
+    info.className = "voice-inbox-recording-display-info";
+    info.setAttribute("role", "button");
+    info.tabIndex = 0;
+    info.title = "打开声笺录音台";
+    const dot = document.createElement("span");
+    dot.className = "voice-inbox-recording-display-dot";
+    const label = document.createElement("span");
+    label.className = "voice-inbox-recording-display-label";
+    label.textContent = "正在录音";
+    const timer = document.createElement("span");
+    timer.className = "voice-inbox-recording-display-timer";
+    timer.textContent = this.formatElapsed(this.recordingElapsedMs());
+    const title = document.createElement("span");
+    title.className = "voice-inbox-recording-display-title";
+    title.textContent = recording.displayTitle || "未命名录音";
+    title.title = title.textContent;
+    info.append(dot, label, timer, title);
+    const openWorkbench = () => {
+      void this.activateView();
+      if (mode === "fullscreen" && this.recording === recording) {
+        this.setRecordingDisplayDismissed(true);
+      }
+    };
+    info.addEventListener("click", openWorkbench);
+    info.addEventListener("keydown", (event) => {
+      if (event.key === "Enter" || event.key === " ") {
+        event.preventDefault();
+        openWorkbench();
+      }
+    });
+
+    const actions = document.createElement("div");
+    actions.className = "voice-inbox-recording-display-actions";
+
+    const pause = document.createElement("button");
+    pause.type = "button";
+    pause.className = "voice-inbox-recording-display-button";
+    pause.dataset.action = "pause";
+    pause.textContent = "暂停";
+    pause.addEventListener("click", () => {
+      const current = this.recording;
+      const state = current?.currentPart?.mediaRecorder?.state;
+      if (state === "paused") this.resumeRecording();
+      else this.pauseRecording();
+      this.updateRecordingDisplay();
+    });
+
+    const stop = document.createElement("button");
+    stop.type = "button";
+    stop.className = "voice-inbox-recording-display-button is-danger";
+    stop.dataset.action = "stop";
+    stop.textContent = "停止录音";
+    stop.addEventListener("click", () => {
+      this.stopRecording();
+    });
+
+    actions.append(pause, stop);
+
+    if (mode === "strip") {
+      const open = document.createElement("button");
+      open.type = "button";
+      open.className = "voice-inbox-recording-display-button";
+      open.dataset.action = "open";
+      open.textContent = "工作台";
+      open.addEventListener("click", openWorkbench);
+      actions.appendChild(open);
+      const toggleLiveTranscription = document.createElement("button");
+      toggleLiveTranscription.type = "button";
+      toggleLiveTranscription.className = "voice-inbox-recording-display-button";
+      toggleLiveTranscription.dataset.action = "toggle-live-transcription";
+      toggleLiveTranscription.textContent = recording.liveEnabled ? "关闭转写" : "开启转写";
+      toggleLiveTranscription.title = recording.liveEnabled
+        ? "关闭实时转写，主录音仍会继续"
+        : "在不中断主录音的情况下开启实时转写";
+      toggleLiveTranscription.addEventListener("click", () => {
+        const activeRecording = this.recording;
+        if (!activeRecording) return;
+        void this.setRecordingLiveTranscription(!activeRecording.liveEnabled);
+      });
+      actions.appendChild(toggleLiveTranscription);
+      const toggleLiveText = document.createElement("button");
+      toggleLiveText.type = "button";
+      toggleLiveText.className = "voice-inbox-recording-display-button";
+      toggleLiveText.dataset.action = "toggle-live-text";
+      toggleLiveText.textContent = this.settings.recordingStripLiveText ? "隐藏文字" : "显示文字";
+      toggleLiveText.title = "显示或隐藏顶部横条下方的实时文字";
+      toggleLiveText.hidden = !recording.liveEnabled;
+      toggleLiveText.addEventListener("click", () => {
+        this.settings.recordingStripLiveText = !this.settings.recordingStripLiveText;
+        void this.saveState();
+        this.updateRecordingDisplay();
+      });
+      actions.appendChild(toggleLiveText);
+      const hide = document.createElement("button");
+      hide.type = "button";
+      hide.className = "voice-inbox-recording-display-button";
+      hide.dataset.action = "hide";
+      hide.textContent = "隐藏";
+      hide.title = "隐藏录音状态提示，可从声笺录音台重新显示";
+      hide.addEventListener("click", () => {
+        this.setRecordingDisplayDismissed(true);
+      });
+      actions.appendChild(hide);
+    } else {
+      const dismiss = document.createElement("button");
+      dismiss.type = "button";
+      dismiss.className = "voice-inbox-recording-display-button";
+      dismiss.dataset.action = "dismiss";
+      dismiss.textContent = "收起";
+      dismiss.addEventListener("click", () => {
+        this.setRecordingDisplayDismissed(true);
+      });
+      actions.appendChild(dismiss);
+    }
+
+    if (mode === "strip") {
+      const mainRow = document.createElement("div");
+      mainRow.className = "voice-inbox-recording-display-main";
+      mainRow.append(dragHandle, info, actions);
+      panel.append(mainRow, this.buildRecordingStripLivePreview(recording));
+    } else {
+      panel.append(info, actions);
+    }
+    root.appendChild(panel);
+    return root;
+  }
+
+  buildRecordingStripLivePreview(recording) {
+    const preview = document.createElement("div");
+    preview.className = "voice-inbox-recording-strip-live";
+    preview.hidden = !recording.liveEnabled || !this.settings.recordingStripLiveText;
+
+    const text = document.createElement("div");
+    text.className = "voice-inbox-recording-strip-live-text";
+    text.textContent = recordingLivePreviewText(recording);
+    setStyleProperty(
+      text,
+      "--voice-inbox-strip-live-lines",
+      String(this.recordingStripLiveLines())
+    );
+
+    const resize = document.createElement("button");
+    resize.type = "button";
+    resize.className = "voice-inbox-recording-strip-live-resize";
+    resize.dataset.action = "resize-live";
+    resize.setAttribute("aria-label", "拖动调整实时文字显示行数");
+    resize.title = "拖动调整实时文字显示行数（2–12 行），也可用方向键逐行调整";
+    resize.setAttribute("aria-valuemin", "2");
+    resize.setAttribute("aria-valuemax", "12");
+    resize.setAttribute("aria-valuenow", String(this.recordingStripLiveLines()));
+    const grip = document.createElement("span");
+    grip.className = "voice-inbox-recording-strip-live-resize-grip";
+    resize.appendChild(grip);
+    resize.addEventListener("pointerdown", (event) => {
+      this.beginRecordingStripLiveResize(event, text, resize, recording);
+    });
+    resize.addEventListener("keydown", (event) => {
+      if (event.key !== "ArrowUp" && event.key !== "ArrowDown") return;
+      event.preventDefault();
+      const current = this.recordingStripLiveLines();
+      const next = clamp(current + (event.key === "ArrowUp" ? 1 : -1), 2, 12);
+      if (next === current) return;
+      this.settings.recordingStripLiveLines = next;
+      void this.saveState();
+      this.updateRecordingDisplay();
+    });
+
+    preview.append(text, resize);
+    return preview;
+  }
+
+  recordingStripLiveLines() {
+    return clamp(Math.round(Number(this.settings.recordingStripLiveLines) || 2), 2, 12);
+  }
+
+  beginRecordingStripLiveResize(event, text, resize, recording) {
+    if (event.pointerType === "mouse" && event.button !== 0) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const root = this.recordingDisplayEl;
+    if (!root) return;
+    const startY = event.clientY;
+    const startLines = this.recordingStripLiveLines();
+    const style =
+      typeof window.getComputedStyle === "function" ? window.getComputedStyle(text) : null;
+    const fontSize = parseFloat(style?.fontSize || "") || 14;
+    const lineHeight = parseFloat(style?.lineHeight || "") || fontSize * 1.55;
+    let nextLines = startLines;
+    root.classList.add("is-resizing-live");
+
+    const applyLines = (lines) => {
+      nextLines = clamp(lines, 2, 12);
+      setStyleProperty(text, "--voice-inbox-strip-live-lines", nextLines);
+      resize.setAttribute("aria-valuenow", String(nextLines));
+      text.scrollTop = text.scrollHeight;
+      this.applyRecordingDisplayPosition(recording);
+    };
+    const move = (moveEvent) => {
+      const delta = Math.round((moveEvent.clientY - startY) / lineHeight);
+      applyLines(startLines + delta);
+    };
+    const finish = () => {
+      root.classList.remove("is-resizing-live");
+      window.removeEventListener("pointermove", move);
+      window.removeEventListener("pointerup", finish);
+      window.removeEventListener("pointercancel", finish);
+      if (nextLines !== startLines) {
+        this.settings.recordingStripLiveLines = nextLines;
+        void this.saveState();
+      }
+      this.updateRecordingDisplay();
+    };
+    window.addEventListener("pointermove", move);
+    window.addEventListener("pointerup", finish);
+    window.addEventListener("pointercancel", finish);
+  }
+
+  updateRecordingStripLiveText(recording) {
+    const root = this.recordingDisplayEl;
+    if (!root || this.recordingDisplayMode !== "strip") return;
+    const preview = root.querySelector(".voice-inbox-recording-strip-live");
+    const panel = root.querySelector(".voice-inbox-recording-display-panel");
+    const toggle = root.querySelector('[data-action="toggle-live-text"]');
+    const transcriptionToggle = root.querySelector(
+      '[data-action="toggle-live-transcription"]'
+    );
+    const enabled = Boolean(recording.liveEnabled);
+    const visible = enabled && this.settings.recordingStripLiveText !== false;
+    if (preview) {
+      preview.hidden = !visible;
+      preview.classList.toggle("is-processing", recording.livePending > 0);
+      preview.title = recording.liveError || "";
+    }
+    if (panel) panel.classList.toggle("has-strip-live-text", visible);
+    if (toggle) {
+      toggle.hidden = !enabled;
+      toggle.disabled = !enabled;
+      toggle.textContent = visible ? "隐藏文字" : "显示文字";
+      toggle.title = visible ? "隐藏顶部横条下方的实时文字" : "显示顶部横条下方的实时文字";
+    }
+    if (transcriptionToggle) {
+      transcriptionToggle.textContent = enabled ? "关闭转写" : "开启转写";
+      transcriptionToggle.title = enabled
+        ? "关闭实时转写，主录音仍会继续"
+        : "在不中断主录音的情况下开启实时转写";
+    }
+    if (!preview || !visible) return;
+    const text = preview.querySelector(".voice-inbox-recording-strip-live-text");
+    const resize = preview.querySelector(".voice-inbox-recording-strip-live-resize");
+    if (text) {
+      const content = recordingLivePreviewText(recording);
+      if (text.textContent !== content) {
+        text.textContent = content;
+      }
+      text.scrollTop = text.scrollHeight;
+      setStyleProperty(
+        text,
+        "--voice-inbox-strip-live-lines",
+        String(this.recordingStripLiveLines())
+      );
+    }
+    if (resize) resize.setAttribute("aria-valuenow", String(this.recordingStripLiveLines()));
+  }
+
+  updateRecordingDisplay() {
+    if (typeof document === "undefined" || !document.body || typeof document.createElement !== "function") {
+      return;
+    }
+    const recording = this.recording;
+    const configured = String(this.settings.recordingDisplay || "none");
+    const mode =
+      recording && configured !== "none" && !recording.displayDismissed
+        ? configured
+        : "none";
+    if (mode === "none") {
+      if (this.recordingDisplayEl) this.recordingDisplayEl.remove();
+      this.recordingDisplayEl = null;
+      this.recordingDisplayMode = "";
+      return;
+    }
+    if (
+      !this.recordingDisplayEl ||
+      !document.body.contains(this.recordingDisplayEl) ||
+      this.recordingDisplayMode !== mode ||
+      this.recordingDisplayEl.dataset.recordingSession !== String(recording.sessionId || "")
+    ) {
+      if (this.recordingDisplayEl) this.recordingDisplayEl.remove();
+      this.recordingDisplayEl = this.buildRecordingDisplay(mode, recording);
+      this.recordingDisplayEl.dataset.recordingSession = String(recording.sessionId || "");
+      document.body.appendChild(this.recordingDisplayEl);
+      this.recordingDisplayMode = mode;
+      this.applyRecordingDisplayPosition(recording);
+    }
+    const timer = this.recordingDisplayEl.querySelector(".voice-inbox-recording-display-timer");
+    if (timer) timer.textContent = this.formatElapsed(this.recordingElapsedMs());
+    const title = this.recordingDisplayEl.querySelector(".voice-inbox-recording-display-title");
+    if (title && recording.displayTitle) {
+      title.textContent = recording.displayTitle;
+      title.title = recording.displayTitle;
+    }
+    const state = recording.currentPart?.mediaRecorder?.state;
+    const paused = state === "paused";
+    const pause = this.recordingDisplayEl.querySelector('[data-action="pause"]');
+    if (pause) pause.textContent = paused ? "继续" : "暂停";
+    this.recordingDisplayEl.classList.toggle("is-paused", paused);
+    this.updateRecordingStripLiveText(recording);
+  }
+
+  async saveState() {
+    await this.saveData({ settings: this.settings, queue: this.queue });
+  }
+
+  async activateView() {
+    const existing = this.app.workspace.getLeavesOfType(VIEW_TYPE)[0];
+    if (existing) {
+      await this.app.workspace.revealLeaf(existing);
+      return;
+    }
+    const leaf = this.app.workspace.getRightLeaf(false) || this.app.workspace.getLeaf(true);
+    await leaf.setViewState({ type: VIEW_TYPE, active: true });
+    await this.app.workspace.revealLeaf(leaf);
+  }
+
+  async activateListView() {
+    const existing = this.app.workspace.getLeavesOfType(LIST_VIEW_TYPE)[0];
+    if (existing) {
+      await this.app.workspace.revealLeaf(existing);
+      return;
+    }
+    const leaf = this.app.workspace.getLeaf("tab");
+    await leaf.setViewState({ type: LIST_VIEW_TYPE, active: true });
+    await this.app.workspace.revealLeaf(leaf);
+  }
+
+  refreshViews() {
+    this.updateRecordingDisplay();
+    for (const leaf of this.app.workspace.getLeavesOfType(VIEW_TYPE)) {
+      const view = leaf.view;
+      if (view instanceof VoiceInboxView) view.refresh();
+    }
+    for (const leaf of this.app.workspace.getLeavesOfType(LIST_VIEW_TYPE)) {
+      const view = leaf.view;
+      if (view instanceof VoiceInboxListView) view.refresh();
+    }
+    void this.probeMissingDurations();
+  }
+
+  async probeMissingDurations() {
+    if (this.durationProbing) return;
+    this.durationProbing = true;
+    try {
+      while (true) {
+        const item = this.queue.find(
+          (candidate) => !(Number(candidate.durationMs) > 0) && !this.durationProbed.has(candidate.id)
+        );
+        if (!item) break;
+        await this.probeItemDuration(item);
+      }
+    } finally {
+      this.durationProbing = false;
+    }
+  }
+
+  async probeItemDuration(item) {
+    if (!item || Number(item.durationMs) > 0) return;
+    if (this.durationProbed.has(item.id)) return;
+    this.durationProbed.add(item.id);
+    const audioFile = this.app.vault.getAbstractFileByPath(normalizePath(item.audioPath));
+    if (!(audioFile instanceof TFile)) return;
+    try {
+      const bytes = await this.app.vault.readBinary(audioFile);
+      const durationMs = await measureAudioDuration(bytes);
+      if (!(durationMs > 0)) return;
+      const current = this.queue.find((candidate) => candidate.id === item.id);
+      if (!current) return;
+      current.durationMs = durationMs;
+      await this.saveState();
+      await this.writeItemToNote(current);
+      this.refreshViews();
+    } catch (error) {
+      console.warn("Voice Inbox could not probe audio duration", error);
+    }
+  }
+
+  async syncQueueNoteBlocks() {
+    const byNote = new Map();
+    for (const item of this.queue) {
+      if (!item?.id || !item.notePath) continue;
+      const notePath = normalizePath(item.notePath);
+      if (!byNote.has(notePath)) byNote.set(notePath, []);
+      byNote.get(notePath).push(item);
+    }
+    for (const [notePath, items] of byNote) {
+      const noteFile = this.app.vault.getAbstractFileByPath(notePath);
+      if (!(noteFile instanceof TFile)) continue;
+      try {
+        const original = await this.app.vault.read(noteFile);
+        let next = original;
+        for (const item of items) {
+          const start = `<!-- voice-inbox:${item.id}:start -->`;
+          if (!next.includes(start)) continue;
+          next = core.replaceQueueItemMarkdown(next, item);
+        }
+        if (next !== original) await this.app.vault.modify(noteFile, next);
+      } catch (error) {
+        console.warn("Voice Inbox could not sync queue note blocks", error);
+      }
+    }
+  }
+
+  async ensureFolder(folder) {
+    const normalized = core.normalizeFolder(folder);
+    if (!normalized) return;
+    let current = "";
+    for (const part of normalized.split("/")) {
+      current = current ? `${current}/${part}` : part;
+      if (!this.app.vault.getAbstractFileByPath(current)) {
+        try {
+          await this.app.vault.createFolder(current);
+        } catch (error) {
+          if (!this.app.vault.getAbstractFileByPath(current)) throw error;
+        }
+      }
+    }
+  }
+
+  chooseRecorderMimeType() {
+    const candidates = [
+      "audio/webm;codecs=opus",
+      "audio/webm",
+      "audio/mp4",
+      "audio/ogg;codecs=opus"
+    ];
+    if (typeof MediaRecorder === "undefined") return "";
+    for (const mime of candidates) {
+      if (MediaRecorder.isTypeSupported(mime)) return mime;
+    }
+    return "";
+  }
+
+  recordingElapsedMs() {
+    if (!this.recording) return 0;
+    const now = Date.now();
+    let elapsed = now - this.recording.startedAt.getTime() - this.recording.pausedTotalMs;
+    if (this.recording.pauseStartedAt) elapsed -= now - this.recording.pauseStartedAt;
+    return Math.max(0, elapsed);
+  }
+
+  formatElapsed(milliseconds) {
+    const totalSeconds = Math.floor(milliseconds / 1000);
+    const hours = Math.floor(totalSeconds / 3600);
+    const minutes = Math.floor((totalSeconds % 3600) / 60);
+    const seconds = totalSeconds % 60;
+    return hours > 0
+      ? `${String(hours).padStart(2, "0")}:${String(minutes).padStart(2, "0")}:${String(seconds).padStart(2, "0")}`
+      : `${String(minutes).padStart(2, "0")}:${String(seconds).padStart(2, "0")}`;
+  }
+
+  async startRecording(title = "") {
+    if (this.recording) {
+      new Notice("声笺：已经在录音。");
+      return;
+    }
+    if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === "undefined") {
+      new Notice("声笺：当前环境不支持麦克风录音。");
+      return;
+    }
+    const mimeType = this.chooseRecorderMimeType();
+    let stream;
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true
+        }
+      });
+    } catch (error) {
+      new Notice(`声笺：无法访问麦克风。${readableError(error)}`);
+      return;
+    }
+    try {
+      const options = { audioBitsPerSecond: this.settings.recordingBitrate };
+      if (mimeType) options.mimeType = mimeType;
+      const startedAt = new Date();
+      const liveEnabled = Boolean(this.settings.liveTranscription);
+      const sessionId = core.makeRecordingId(startedAt);
+      const displayTitle =
+        String(title || "").trim() || `录音 ${core.formatDisplayDateTime(startedAt)}`;
+      const recording = {
+        stream,
+        mediaRecorder: null,
+        currentPart: null,
+        recorderOptions: options,
+        startedAt,
+        mimeType: mimeType || "audio/webm",
+        title: String(title || "").trim(),
+        displayTitle,
+        liveEnabled,
+        liveEpoch: 0,
+        liveRefreshMs:
+          clamp(Number(this.settings.liveRefreshSeconds) || 5, 3, 30) * 1000,
+        liveTap: null,
+        liveTapTimerId: 0,
+        liveTapCount: 0,
+        liveTapBlocked: false,
+        liveChain: Promise.resolve(),
+        liveSegments: [],
+        liveTranscript: "",
+        livePending: 0,
+        liveError: "",
+        liveFailedProviders: new Set(),
+        sessionId,
+        nextPartIndex: 1,
+        savedParts: 0,
+        saveChain: Promise.resolve(),
+        pausedTotalMs: 0,
+        pauseStartedAt: 0,
+        stopping: false,
+        finishAfterStop: false,
+        unloading: false,
+        timerId: 0
+      };
+      this.recording = recording;
+      this.startRecorderPart(recording);
+      recording.timerId = window.setInterval(() => this.refreshRecordingUi(), 250);
+      if (liveEnabled) this.startLiveTap(recording);
+      this.refreshViews();
+    } catch (error) {
+      for (const track of stream.getTracks()) track.stop();
+      new Notice(`声笺：无法开始录音。${readableError(error)}`);
+    }
+  }
+
+  async setRecordingLiveTranscription(enabled) {
+    const next = Boolean(enabled);
+    const recording = this.recording;
+    this.settings.liveTranscription = next;
+    if (recording) {
+      recording.liveEnabled = next;
+      recording.liveEpoch = (Number(recording.liveEpoch) || 0) + 1;
+      if (!next) {
+        this.stopLiveTap(recording, true);
+        recording.liveError = "";
+      } else {
+        recording.liveTapBlocked = false;
+        recording.liveError = "";
+        if (!recording.liveTap) this.startLiveTap(recording);
+      }
+      this.refreshViews();
+    }
+    await this.saveState();
+  }
+
+  stopLiveTap(recording, cancelled = false) {
+    if (recording.liveTapTimerId) {
+      window.clearTimeout(recording.liveTapTimerId);
+      recording.liveTapTimerId = 0;
+    }
+    const tap = recording.liveTap;
+    if (!tap) return;
+    recording.liveTap = null;
+    if (cancelled) tap.cancelled = true;
+    const mediaRecorder = tap.mediaRecorder;
+    if (!mediaRecorder || mediaRecorder.state === "inactive") return;
+    try {
+      mediaRecorder.stop();
+    } catch (error) {
+      console.warn("Voice Inbox failed to stop live audio tap while switching", error);
+    }
+  }
+
+  startRecorderPart(recording) {
+    const mediaRecorder = new MediaRecorder(recording.stream, recording.recorderOptions);
+    const part = {
+      index: recording.nextPartIndex,
+      mediaRecorder,
+      startedAt: new Date(),
+      chunks: []
+    };
+    recording.nextPartIndex += 1;
+    recording.mediaRecorder = mediaRecorder;
+    recording.currentPart = part;
+    recording.mimeType = mediaRecorder.mimeType || recording.mimeType;
+    mediaRecorder.addEventListener("dataavailable", (event) => {
+      if (event.data && event.data.size > 0) part.chunks.push(event.data);
+    });
+    mediaRecorder.addEventListener("stop", () => {
+      this.handleRecorderPartStop(recording, part);
+    });
+    mediaRecorder.addEventListener("error", (event) => {
+      const error = event.error || new Error("MediaRecorder 错误");
+      new Notice(`声笺：录音失败。${readableError(error)}`);
+      recording.finishAfterStop = true;
+      this.cleanupRecorder(recording);
+    });
+    mediaRecorder.start(1000);
+    return mediaRecorder;
+  }
+
+  startLiveTap(recording) {
+    if (
+      !recording.liveEnabled ||
+      recording.liveTapBlocked ||
+      recording.stopping ||
+      recording.finishAfterStop ||
+      this.recording !== recording ||
+      recording.liveTap
+    ) {
+      return;
+    }
+    let mediaRecorder;
+    try {
+      mediaRecorder = new MediaRecorder(recording.stream, recording.recorderOptions);
+    } catch (error) {
+      recording.liveTapBlocked = true;
+      recording.liveError = `无法开始实时转写音频：${readableError(error)}`;
+      if (recording.liveTapTimerId) {
+        window.clearTimeout(recording.liveTapTimerId);
+        recording.liveTapTimerId = 0;
+      }
+      this.refreshViews();
+      return;
+    }
+    const tap = {
+      index: recording.liveTapCount + 1,
+      startedAt: new Date(),
+      chunks: [],
+      mediaRecorder
+    };
+    recording.liveTapCount = tap.index;
+    recording.liveTap = tap;
+    mediaRecorder.addEventListener("dataavailable", (event) => {
+      if (event.data && event.data.size > 0) tap.chunks.push(event.data);
+    });
+    mediaRecorder.addEventListener("stop", () => {
+      this.handleLiveTapStop(recording, tap);
+    });
+    mediaRecorder.addEventListener("error", (event) => {
+      if (tap.cancelled || this.recording !== recording) return;
+      recording.liveTapBlocked = true;
+      recording.liveError = `实时转写音频失败，主录音继续：${readableError(
+        event.error || new Error("MediaRecorder 错误")
+      )}`;
+      if (recording.liveTapTimerId) {
+        window.clearTimeout(recording.liveTapTimerId);
+        recording.liveTapTimerId = 0;
+      }
+      this.refreshViews();
+    });
+    try {
+      mediaRecorder.start(1000);
+    } catch (error) {
+      recording.liveTapBlocked = true;
+      recording.liveError = `无法开始实时转写音频：${readableError(error)}`;
+      this.refreshViews();
+      return;
+    }
+    if (recording.pauseStartedAt) mediaRecorder.pause();
+    else this.scheduleLiveTapRotation(recording);
+  }
+
+  scheduleLiveTapRotation(recording, delayMs = recording.liveRefreshMs) {
+    if (recording.liveTapTimerId) {
+      window.clearTimeout(recording.liveTapTimerId);
+      recording.liveTapTimerId = 0;
+    }
+    recording.liveTapTimerId = window.setTimeout(() => {
+      recording.liveTapTimerId = 0;
+      if (
+        this.recording !== recording ||
+        !recording.liveEnabled ||
+        recording.stopping ||
+        recording.finishAfterStop ||
+        recording.liveTapBlocked ||
+        recording.pauseStartedAt
+      ) {
+        return;
+      }
+      const mediaRecorder = recording.liveTap?.mediaRecorder;
+      if (!mediaRecorder || mediaRecorder.state !== "recording") return;
+      try {
+        mediaRecorder.stop();
+      } catch (error) {
+        recording.liveTapBlocked = true;
+        recording.liveError = `实时文字刷新失败，主录音继续：${readableError(error)}`;
+        this.refreshViews();
+      }
+    }, Math.max(1000, Number(delayMs) || 1000));
+  }
+
+  handleLiveTapStop(recording, tap) {
+    if (tap.cancelled) return;
+    if (recording.liveTap === tap) recording.liveTap = null;
+    if (recording.liveTapTimerId) {
+      window.clearTimeout(recording.liveTapTimerId);
+      recording.liveTapTimerId = 0;
+    }
+    const shouldContinue =
+      this.recording === recording &&
+      recording.liveEnabled &&
+      !recording.liveTapBlocked &&
+      !recording.stopping &&
+      !recording.finishAfterStop;
+    if (!shouldContinue) return;
+    this.startLiveTap(recording);
+    const blob = new Blob(tap.chunks, { type: recording.mimeType });
+    if (blob.size < 64) return;
+    this.enqueueLiveTranscription(recording, blob, tap.index);
+  }
+
+  enqueueLiveTranscription(recording, blob, index) {
+    const providerIds = this.usableTranscriptionProviderIds();
+    if (!providerIds.length) {
+      recording.liveError = "未配置可用的转写服务，实时文字暂不可用；录音仍会完整保存。";
+      this.refreshLiveText();
+      return;
+    }
+    if (recording.livePending >= 4) {
+      recording.liveError =
+        "实时转写处理较慢，已跳过部分实时预览；完整录音仍会保存并在停止后转写全文。";
+      this.refreshLiveText();
+      return;
+    }
+    recording.livePending += 1;
+    this.refreshLiveText();
+    const liveEpoch = Number(recording.liveEpoch) || 0;
+    const isCurrentLiveStream = () =>
+      this.recording === recording &&
+      recording.liveEnabled &&
+      (Number(recording.liveEpoch) || 0) === liveEpoch &&
+      !recording.stopping &&
+      !recording.finishAfterStop;
+    const task = recording.liveChain.then(async () => {
+      if (!isCurrentLiveStream()) return;
+      try {
+        const definitions = providerIds
+          .map((providerId) => core.providerDefinition(providerId))
+          .filter(Boolean);
+        const needsWav = definitions.some((definition) => Boolean(definition.forceWav));
+        const extension = core.mimeToExtension(recording.mimeType);
+        let sendBlob = blob;
+        let filename = `live-${recording.sessionId}-${String(index).padStart(3, "0")}.${extension}`;
+        if (needsWav) {
+          try {
+            const decoded = await decodeAudio(await blob.arrayBuffer());
+            if (Number.isFinite(decoded?.duration) && decoded.duration > 0) {
+              const wav = encodeMonoWav16k(decoded, 0, decoded.duration, 16000);
+              sendBlob = new Blob([wav], { type: "audio/wav" });
+              filename = `live-${recording.sessionId}-${String(index).padStart(3, "0")}.wav`;
+            }
+          } catch (error) {
+            console.warn("Voice Inbox could not decode live audio chunk for WAV provider", error);
+          }
+        }
+        const { text } = await this.requestTranscriptionWithFallback(
+          sendBlob,
+          filename,
+          providerIds,
+          recording.liveFailedProviders
+        );
+        if (!isCurrentLiveStream()) return;
+        const cleaned = core.mergeTranscriptParts([String(text || "")]);
+        if (cleaned) {
+          recording.liveSegments[index - 1] = cleaned;
+          recording.liveTranscript = core.mergeTranscriptParts(
+            recording.liveSegments.filter(Boolean)
+          );
+          recording.liveError = "";
+        }
+      } catch (error) {
+        if (isCurrentLiveStream()) recording.liveError = readableError(error);
+        console.warn("Voice Inbox live transcription chunk failed", error);
+      } finally {
+        recording.livePending = Math.max(0, recording.livePending - 1);
+        if (this.recording === recording) this.refreshLiveText();
+      }
+    });
+    recording.liveChain = task.catch((error) => {
+      console.error("Voice Inbox live transcription chain failed", error);
+      recording.livePending = Math.max(0, recording.livePending - 1);
+    });
+  }
+
+  handleRecorderPartStop(recording, part) {
+    part.stoppedAt = new Date();
+    const saveTask = recording.saveChain.then(() =>
+      this.finalizeRecordingPart(recording, part, true)
+    );
+    recording.saveChain = saveTask.catch((error) => {
+      console.error("Voice Inbox recording save failed", error);
+    });
+  }
+
+  pauseRecording() {
+    const recording = this.recording;
+    const mediaRecorder = recording?.currentPart?.mediaRecorder;
+    if (!mediaRecorder || mediaRecorder.state !== "recording") return;
+    mediaRecorder.pause();
+    const liveRecorder = recording.liveTap?.mediaRecorder;
+    if (liveRecorder && liveRecorder.state === "recording") liveRecorder.pause();
+    if (recording.liveTapTimerId) {
+      window.clearTimeout(recording.liveTapTimerId);
+      recording.liveTapTimerId = 0;
+    }
+    recording.pauseStartedAt = Date.now();
+    this.refreshViews();
+  }
+
+  resumeRecording() {
+    const recording = this.recording;
+    const mediaRecorder = recording?.currentPart?.mediaRecorder;
+    if (!mediaRecorder || mediaRecorder.state !== "paused") return;
+    mediaRecorder.resume();
+    const liveRecorder = recording.liveTap?.mediaRecorder;
+    if (liveRecorder && liveRecorder.state === "paused") liveRecorder.resume();
+    if (recording.pauseStartedAt) recording.pausedTotalMs += Date.now() - recording.pauseStartedAt;
+    recording.pauseStartedAt = 0;
+    if (
+      recording.liveEnabled &&
+      !recording.liveTapBlocked &&
+      recording.liveTap?.mediaRecorder?.state === "recording"
+    ) {
+      this.scheduleLiveTapRotation(recording);
+    }
+    this.refreshViews();
+  }
+
+  async stopRecording(options = {}) {
+    const recording = this.recording;
+    if (!recording || recording.stopping) {
+      new Notice("声笺：当前没有正在进行的录音。");
+      return;
+    }
+    if (!options.confirmed) {
+      const confirmed = await this.confirmAction({
+        title: "确认停止录音？",
+        description: "停止后，当前录音会保存并加入转写队列，不能继续在同一段录音中追加内容。",
+        details: [
+          "已录制的音频不会丢失。",
+          "如果需要分段记录同一场会议，请先确认当前内容已经录入完整。",
+          ...(this.settings.autoTranscribe
+            ? ["当前已开启自动转写，保存后可能会调用转写服务并产生费用。"]
+            : [])
+        ],
+        confirmLabel: "停止并保存",
+        cancelLabel: "继续录音",
+        dangerous: true
+      });
+      if (!confirmed) return;
+    }
+    if (
+      this.recording !== recording ||
+      recording.stopping ||
+      recording.finishAfterStop
+    ) {
+      return;
+    }
+    recording.stopping = true;
+    recording.finishAfterStop = true;
+    if (recording.liveTapTimerId) {
+      window.clearTimeout(recording.liveTapTimerId);
+      recording.liveTapTimerId = 0;
+    }
+    const liveRecorder = recording.liveTap?.mediaRecorder;
+    if (liveRecorder && liveRecorder.state !== "inactive") {
+      try {
+        liveRecorder.stop();
+      } catch (error) {
+        console.warn("Voice Inbox failed to stop live audio tap", error);
+      }
+    }
+    const mediaRecorder = recording.currentPart?.mediaRecorder || recording.mediaRecorder;
+    if (mediaRecorder && mediaRecorder.state !== "inactive") mediaRecorder.stop();
+  }
+
+  refreshRecordingUi() {
+    this.updateRecordingDisplay();
+    for (const leaf of this.app.workspace.getLeavesOfType(VIEW_TYPE)) {
+      const view = leaf.view;
+      if (view instanceof VoiceInboxView) view.updateRecordingStatus();
+    }
+  }
+
+  refreshLiveText() {
+    for (const leaf of this.app.workspace.getLeavesOfType(VIEW_TYPE)) {
+      const view = leaf.view;
+      if (view instanceof VoiceInboxView) view.updateLiveSession();
+    }
+    for (const leaf of this.app.workspace.getLeavesOfType(LIST_VIEW_TYPE)) {
+      const view = leaf.view;
+      if (view instanceof VoiceInboxListView) view.updateLiveSession();
+    }
+  }
+
+  cleanupRecorder(recording) {
+    if (recording.timerId) window.clearInterval(recording.timerId);
+    if (recording.liveTapTimerId) window.clearTimeout(recording.liveTapTimerId);
+    recording.timerId = 0;
+    recording.liveTapTimerId = 0;
+    recording.stopping = true;
+    const liveTap = recording.liveTap;
+    recording.liveTap = null;
+    if (liveTap?.mediaRecorder && liveTap.mediaRecorder.state !== "inactive") {
+      try {
+        liveTap.mediaRecorder.stop();
+      } catch (error) {
+        console.warn("Voice Inbox failed to stop live audio tap during cleanup", error);
+      }
+    }
+    for (const track of recording.stream.getTracks()) track.stop();
+    if (this.recording === recording) this.recording = null;
+    this.refreshViews();
+  }
+
+  async finalizeRecordingPart(recording, part, finalPart) {
+    try {
+      const blob = new Blob(part.chunks, { type: recording.mimeType });
+      const arrayBuffer = await blob.arrayBuffer();
+      if (arrayBuffer.byteLength < 64) {
+        if (finalPart) {
+          if (recording.savedParts === 0) throw new Error("录音数据为空。");
+          this.cleanupRecorder(recording);
+          new Notice("声笺：录音已保存并加入转写队列。");
+        }
+        return;
+      }
+      const extension = core.mimeToExtension(recording.mimeType);
+      const id = recording.sessionId;
+      let durationMs = await measureAudioDuration(arrayBuffer);
+      if (!durationMs && part.stoppedAt instanceof Date) {
+        durationMs = Math.max(0, part.stoppedAt.getTime() - part.startedAt.getTime());
+      }
+      const audioPath = core.recordingAudioPath(
+        this.settings.audioFolder,
+        part.startedAt,
+        id,
+        extension
+      );
+      const folder = audioPath.split("/").slice(0, -1).join("/");
+      await this.ensureFolder(folder);
+      await this.app.vault.createBinary(normalizePath(audioPath), arrayBuffer);
+      const item = this.makeQueueItem({
+        id,
+        title: recording.displayTitle,
+        audioPath,
+        createdAt: part.startedAt,
+        mimeType: recording.mimeType
+      });
+      item.durationMs = durationMs;
+      if (recording.liveEnabled) {
+        item.liveDraft = String(recording.liveTranscript || "");
+      }
+      this.queue.push(item);
+      recording.savedParts += 1;
+      await this.writeItemToNote(item);
+      await this.saveState();
+      this.refreshViews();
+      if (this.settings.autoTranscribe) void this.processQueue();
+      if (finalPart) {
+        this.cleanupRecorder(recording);
+        new Notice("声笺：录音已保存并加入转写队列。");
+      }
+    } catch (error) {
+      if (finalPart) {
+        this.cleanupRecorder(recording);
+        new Notice(`声笺：保存录音失败。${readableError(error)}`);
+      } else {
+        new Notice(`声笺：第 ${part.index} 段保存失败。${readableError(error)}`);
+      }
+    }
+  }
+
+  makeQueueItem({ id, title, audioPath, createdAt, mimeType }) {
+    const date = createdAt instanceof Date ? createdAt : new Date(createdAt || Date.now());
+    return {
+      id: id || core.makeRecordingId(date),
+      title: core.sanitizeFileName(title, `录音 ${core.formatDisplayDateTime(date)}`),
+      audioPath: normalizePath(audioPath),
+      notePath: normalizePath(core.recordingNotePath(this.settings.noteFolder, date)),
+      createdAt: date.getTime(),
+      createdAtLabel: core.formatDisplayDateTime(date),
+      durationMs: 0,
+      mimeType: mimeType || mimeOfPath(audioPath),
+      status: "pending",
+      error: "",
+      segmentTexts: [],
+      transcript: "",
+      progress: { done: 0, total: 0 },
+      polishedText: "",
+      customSpeakerNames: [],
+      tags: [],
+      liveDraft: "",
+      audioDeleted: false,
+      textDeleted: false,
+      polishStatus: "idle",
+      polishError: "",
+      titleStatus: "idle",
+      titleError: "",
+      meetingSummary: "",
+      summaryStatus: "idle",
+      summaryError: "",
+      summaryOwner: true
+    };
+  }
+
+  async queueActiveAudio() {
+    const file = this.app.workspace.getActiveFile();
+    if (!(file instanceof TFile) || !AUDIO_EXTENSIONS.has(extensionOf(file.path))) {
+      new Notice("声笺：请先在编辑器或文件列表中选中一个音频文件。");
+      return;
+    }
+    if (this.queue.some((item) => item.audioPath === file.path)) {
+      new Notice("声笺：该音频已经在转写队列中。");
+      return;
+    }
+    if (this.settings.autoTranscribe) {
+      const confirmed = await this.confirmAction({
+        title: "确认加入并立即转写？",
+        description: `“${file.basename}”将加入转写队列，并立即调用已配置的转写服务。`,
+        details: [
+          "转写服务可能会产生额外费用。",
+          "转写完成后可能会继续执行已开启的自动润色、标题或会议纪要功能。"
+        ],
+        confirmLabel: "加入并转写"
+      });
+      if (!confirmed) return;
+    }
+    const item = this.makeQueueItem({
+      title: file.basename,
+      audioPath: file.path,
+      createdAt: new Date()
+    });
+    this.queue.push(item);
+    await this.writeItemToNote(item);
+    await this.saveState();
+    this.refreshViews();
+    new Notice("声笺：音频已加入转写队列。");
+    if (this.settings.autoTranscribe) void this.processQueue();
+  }
+
+  async writeItemToNote(item) {
+    const notePath = normalizePath(item.notePath);
+    const existing = this.app.vault.getAbstractFileByPath(notePath);
+    let text;
+    if (existing instanceof TFile) {
+      text = await this.app.vault.read(existing);
+    } else {
+      const parent = notePath.split("/").slice(0, -1).join("/");
+      await this.ensureFolder(parent);
+      text = core.initialDailyNote(new Date(item.createdAt));
+    }
+    const next = core.replaceQueueItemMarkdown(text, item);
+    if (existing instanceof TFile) {
+      if (next !== text) await this.app.vault.modify(existing, next);
+    } else {
+      await this.app.vault.create(notePath, next);
+    }
+  }
+
+  async retryItem(id, options = {}) {
+    const item = this.queue.find((candidate) => candidate.id === id);
+    if (!item) return;
+    if (item.audioDeleted) {
+      new Notice("声笺：录音文件已删除，无法重新转写。");
+      return;
+    }
+    if (item.status === "done" && !item.textDeleted) return;
+    if (!options.confirmed && !options.silent) {
+      const confirmed = await this.confirmAction({
+        title: "确认重新转写？",
+        description: item.textDeleted
+          ? "将使用保留的音频重新调用转写服务，并生成新的转写文本。"
+          : "将再次调用转写服务处理这段音频。",
+        details: [
+          "转写服务可能会产生额外费用。",
+          "新的结果会替换该录音当前的转写状态。"
+        ],
+        confirmLabel: "开始转写"
+      });
+      if (!confirmed) return;
+    }
+    item.status = "pending";
+    item.textDeleted = false;
+    item.error = "";
+    item.polishedText = "";
+    item.customSpeakerNames = [];
+    item.polishStatus = "idle";
+    item.polishError = "";
+    item.meetingSummary = "";
+    item.summaryStatus = "idle";
+    item.summaryError = "";
+    if (item.sessionId) item.summaryOwner = Boolean(item.isFinalPart);
+    await this.saveState();
+    await this.writeItemToNote(item);
+    this.refreshViews();
+    void this.processQueue();
+  }
+
+  async retryFailed(options = {}) {
+    const failed = this.queue.filter(
+      (item) => item.status === "failed" && !item.audioDeleted
+    );
+    if (!failed.length) {
+      new Notice("声笺：没有可以重试的失败任务。");
+      return;
+    }
+    if (!options.confirmed && !options.silent) {
+      const confirmed = await this.confirmAction({
+        title: `确认重试 ${failed.length} 个失败任务？`,
+        description: "将依次重新调用转写服务处理这些失败任务。",
+        details: ["可能产生额外的转写服务费用。"],
+        confirmLabel: "重试全部"
+      });
+      if (!confirmed) return;
+    }
+    let count = 0;
+    for (const item of this.queue) {
+      if (item.status !== "failed" || item.audioDeleted) continue;
+      item.status = "pending";
+      item.textDeleted = false;
+      item.error = "";
+      item.polishedText = "";
+      item.customSpeakerNames = [];
+      item.polishStatus = "idle";
+      item.polishError = "";
+      item.meetingSummary = "";
+      item.summaryStatus = "idle";
+      item.summaryError = "";
+      if (item.sessionId) item.summaryOwner = Boolean(item.isFinalPart);
+      await this.writeItemToNote(item);
+      count += 1;
+    }
+    if (count > 0) {
+      await this.saveState();
+      this.refreshViews();
+      new Notice(`声笺：已重新排队 ${count} 个任务。`);
+      void this.processQueue();
+    }
+  }
+
+  async requestChatCompletion(messages, label = "AI 文本服务") {
+    const allServices = core.textAiServices(this.settings);
+    const services = allServices.filter((service) => service.enabled);
+    const candidates = services.filter(
+      (service) => core.validateTextAiService(service) === ""
+    );
+    if (!candidates.length) {
+      const validationError =
+        services.map(core.validateTextAiService).find(Boolean) ||
+        "请至少启用一个 AI 文本服务。";
+      throw new Error(validationError);
+    }
+    const errors = [];
+    for (let index = 0; index < candidates.length; index += 1) {
+      try {
+        return await this.requestChatCompletionOnce(candidates[index], messages, label);
+      } catch (error) {
+        const serviceNumber = allServices.indexOf(candidates[index]) + 1;
+        errors.push(`服务 ${serviceNumber}：${readableError(error)}`);
+        console.warn(`Voice Inbox AI service ${serviceNumber} failed`, error);
+      }
+    }
+    throw new Error(
+      errors.length === 1 ? errors[0] : `所有 AI 服务均失败。${errors.join("；")}`
+    );
+  }
+
+  async requestChatCompletionOnce(service, messages, label = "AI 文本服务") {
+    const endpoint = core.normalizeChatEndpoint(service.baseUrl);
+    const headers = {};
+    const localMagpie =
+      service.preset === "magpie" && core.isLocalMagpieUrl(service.baseUrl);
+    if (!localMagpie && String(service.apiKey || "").trim()) {
+      headers.Authorization = `Bearer ${String(service.apiKey).trim()}`;
+    }
+    const { text, json } = await this.sendHttpRequest({
+      url: endpoint,
+      headers,
+      contentType: "application/json",
+      body: JSON.stringify({
+        model: String(service.model || "").trim(),
+        messages,
+        temperature: clamp(Number(service.temperature) || 0, 0, 2),
+        stream: false
+      }),
+      serviceName: label
+    });
+    if (json?.error) {
+      throw new Error(`${label}返回错误：${json.error.message || JSON.stringify(json.error)}`);
+    }
+    let content = json?.choices?.[0]?.message?.content ?? json?.output_text ?? "";
+    if (Array.isArray(content)) {
+      content = content
+        .map((part) => (typeof part === "string" ? part : part?.text || ""))
+        .join("")
+        .trim();
+    }
+    if (typeof content !== "string" || !content.trim()) {
+      throw new Error(`${label}没有返回可用文本：${compactErrorDetail(text)}`);
+    }
+    return content.trim();
+  }
+
+  async fetchMagpieModels(kind = "chat", options = {}) {
+    const baseUrl = String(options.baseUrl || MAGPIE_DEFAULT_BASE_URL).trim();
+    const url = core.magpieModelsEndpoint(baseUrl, kind);
+    if (!url) throw new Error("请先填写 Magpie 地址。");
+    const headers = {};
+    const apiKey = String(options.apiKey || "").trim();
+    if (apiKey && !core.isLocalMagpieUrl(baseUrl)) {
+      headers.Authorization = `Bearer ${apiKey}`;
+    }
+    const { json } = await this.sendHttpRequest({
+      url,
+      method: "GET",
+      headers,
+      serviceName: "Magpie"
+    });
+    const normalizedKind = kind === "transcription" ? "transcription" : "chat";
+    const models = (Array.isArray(json?.data) ? json.data : [])
+      .filter((model) => model?.id && (!model.kind || model.kind === normalizedKind))
+      .map((model) => ({
+        id: String(model.id),
+        label: String(model.display_name || model.name || model.id)
+      }));
+    if (!models.length) {
+      throw new Error(
+        `Magpie 没有返回可用的${normalizedKind === "transcription" ? "转写" : "对话"}模型。`
+      );
+    }
+    return models;
+  }
+
+  itemForAction(input) {
+    return typeof input === "string"
+      ? this.queue.find((candidate) => candidate.id === input)
+      : input;
+  }
+
+  sessionItems(item) {
+    if (!item?.sessionId) return item ? [item] : [];
+    return this.queue
+      .filter((candidate) => candidate.sessionId === item.sessionId)
+      .sort((left, right) => (left.partIndex || 0) - (right.partIndex || 0));
+  }
+
+  async polishItem(input, options = {}) {
+    const item = this.itemForAction(input);
+    if (!item) return false;
+    if (item.status !== "done" || !item.transcript) {
+      if (!options.silent) new Notice("声笺：这段录音还没有可润色的转写文本。");
+      return false;
+    }
+    if (item.polishStatus === "processing") return false;
+    if (!options.silent && !options.confirmed) {
+      const hasExisting = Boolean(item.polishedText);
+      const confirmed = await this.confirmAction({
+        title: hasExisting ? "确认重新润色？" : "确认开始 AI 润色？",
+        description: hasExisting
+          ? "重新润色将覆盖当前的 AI 润色内容。"
+          : "将把转写文本发送到已配置的 AI 服务进行处理。",
+        details: [
+          "AI 服务可能会产生额外费用。",
+          hasExisting
+            ? "原始转写内容不会被覆盖。"
+            : "润色结果会单独显示，不会覆盖原始转写。"
+        ],
+        confirmLabel: hasExisting ? "重新润色" : "开始润色",
+        dangerous: hasExisting
+      });
+      if (!confirmed) return false;
+    }
+    item.polishStatus = "processing";
+    item.polishError = "";
+    await this.saveState();
+    this.refreshViews();
+    try {
+      const extra = String(this.settings.polishPrompt || "").trim();
+      const systemPrompt = extra
+        ? `${POLISH_SYSTEM_PROMPT}\n\n用户补充要求：\n${extra}`
+        : POLISH_SYSTEM_PROMPT;
+      const polishedText = await this.requestChatCompletion(
+        [
+          { role: "system", content: systemPrompt },
+          { role: "user", content: item.transcript }
+        ],
+        "AI 润色服务"
+      );
+      item.polishedText = polishedText;
+      item.customSpeakerNames = [];
+      item.polishStatus = "done";
+      item.polishError = "";
+      delete item.speakerText;
+      delete item.speakerStatus;
+      delete item.speakerError;
+      await this.writeItemToNote(item);
+      await this.saveState();
+      this.refreshViews();
+      if (!options.silent) new Notice("声笺：AI 润色已完成。");
+      return true;
+    } catch (error) {
+      item.polishStatus = "failed";
+      item.polishError = readableError(error);
+      await this.writeItemToNote(item);
+      await this.saveState();
+      this.refreshViews();
+      if (!options.silent) new Notice(`声笺：AI 润色失败。${item.polishError}`);
+      return false;
+    }
+  }
+
+  async renamePolishedSpeaker(input, options = {}) {
+    const item = this.itemForAction(input);
+    if (!item || !item.polishedText) {
+      new Notice("声笺：当前没有可修改说话人的 AI 润色内容。");
+      return false;
+    }
+    const toLabel = core.normalizeSpeakerName(options.toLabel);
+    if (!toLabel) {
+      new Notice("声笺：请输入有效的说话人名称。");
+      return false;
+    }
+    const known = new Set(
+      (Array.isArray(item.customSpeakerNames) ? item.customSpeakerNames : [])
+        .map(core.normalizeSpeakerName)
+        .filter(Boolean)
+    );
+    const fromLabel = core.normalizeSpeakerName(options.fromLabel);
+    if (fromLabel) known.add(fromLabel);
+    const individual = options.occurrenceIndex !== undefined && options.occurrenceIndex !== null;
+    const result = individual
+      ? core.renameSpeakerLabelAt(item.polishedText, options.occurrenceIndex, toLabel, known)
+      : core.renameSpeakerEverywhere(item.polishedText, fromLabel, toLabel, known);
+    if (!result.changed) {
+      new Notice("声笺：说话人名称没有变化。");
+      return false;
+    }
+    item.polishedText = result.text;
+    known.add(toLabel);
+    item.customSpeakerNames = [...known];
+    await this.writeItemToNote(item);
+    await this.saveState();
+    this.refreshViews();
+    const previous = result.fromLabel || fromLabel || "说话人";
+    new Notice(
+      individual
+        ? `声笺：已将这一处“${previous}”改为“${toLabel}”。`
+        : `声笺：已将全部“${previous}”改为“${toLabel}”。`
+    );
+    return true;
+  }
+
+  async renameRecordingTitle(input, value) {
+    const item = this.itemForAction(input);
+    if (!item) return false;
+    const raw = String(value ?? "")
+      .replace(/[\r\n]+/g, " ")
+      .replace(/\s+/g, " ")
+      .trim();
+    const safeTitle = core.sanitizeFileName(raw, "");
+    if (!safeTitle) {
+      new Notice("声笺：请输入有效的录音标题。");
+      return false;
+    }
+    const group = this.sessionItems(item);
+    if (group.every((candidate) => candidate.title === safeTitle)) {
+      new Notice("声笺：录音标题没有变化。");
+      return false;
+    }
+    for (const candidate of group) {
+      if (candidate.sessionId) {
+        candidate.liveTitle = safeTitle;
+        candidate.title = core.sanitizeFileName(
+          `${safeTitle} · 第 ${candidate.partIndex || "?"} 段`,
+          safeTitle
+        );
+      } else {
+        candidate.title = safeTitle;
+      }
+      candidate.titleStatus = "done";
+      candidate.titleError = "";
+      await this.writeItemToNote(candidate);
+    }
+    await this.saveState();
+    this.refreshViews();
+    new Notice(`声笺：录音标题已更新为「${safeTitle}」。`);
+    return true;
+  }
+
+  async generateTitle(input, options = {}) {
+    const item = this.itemForAction(input);
+    if (!item) return false;
+    const group = this.sessionItems(item);
+    const usable = group.filter(
+      (candidate) =>
+        candidate.status === "done" &&
+        (candidate.transcript || candidate.polishedText)
+    );
+    if (!usable.length) {
+      if (!options.silent) new Notice("声笺：还没有可用于生成标题的转写文本。");
+      return false;
+    }
+    if (group.some((candidate) => candidate.titleStatus === "processing")) return false;
+    if (!options.silent && !options.confirmed) {
+      const currentTitle = item.liveTitle || item.title;
+      const confirmed = await this.confirmAction({
+        title: "确认自动生成标题？",
+        description: `当前标题“${currentTitle}”将被新生成的标题替换。`,
+        details: [
+          "系统会根据转写内容重新生成标题。",
+          "配置了 AI 文本服务时，可能会产生额外费用。"
+        ],
+        confirmLabel: "生成并替换标题",
+        dangerous: true
+      });
+      if (!confirmed) return false;
+    }
+    for (const candidate of group) {
+      candidate.titleStatus = "processing";
+      candidate.titleError = "";
+    }
+    await this.saveState();
+    this.refreshViews();
+    const content = usable
+      .map((candidate) => candidate.polishedText || candidate.transcript)
+      .join("\n\n");
+    let title = "";
+    if (core.validateTextAiSettings(this.settings) === "") {
+      try {
+        const extra = String(this.settings.titlePrompt || "").trim();
+        const systemPrompt = extra
+          ? `${TITLE_SYSTEM_PROMPT}\n\n用户补充要求：\n${extra}`
+          : TITLE_SYSTEM_PROMPT;
+        const rawTitle = await this.requestChatCompletion(
+          [
+            { role: "system", content: systemPrompt },
+            { role: "user", content }
+          ],
+          "自动标题服务"
+        );
+        title = cleanGeneratedTitle(rawTitle);
+      } catch (error) {
+        console.warn("Voice Inbox title generation failed, using local fallback", error);
+      }
+    }
+    if (!title) title = core.deriveTitleFromText(content, 20);
+    if (!title) {
+      for (const candidate of group) {
+        candidate.titleStatus = "failed";
+        candidate.titleError = "无法从转写内容生成标题。";
+      }
+      await this.saveState();
+      this.refreshViews();
+      if (!options.silent) new Notice("声笺：无法从转写内容生成标题。");
+      return false;
+    }
+    const safeTitle = core.sanitizeFileName(title, "录音标题");
+    for (const candidate of group) {
+      if (candidate.sessionId) {
+        candidate.liveTitle = safeTitle;
+        candidate.title = core.sanitizeFileName(
+          `${safeTitle} · 第 ${candidate.partIndex || "?"} 段`,
+          safeTitle
+        );
+      } else {
+        candidate.title = safeTitle;
+      }
+      candidate.titleStatus = "done";
+      candidate.titleError = "";
+      await this.writeItemToNote(candidate);
+    }
+    await this.saveState();
+    this.refreshViews();
+    if (!options.silent) new Notice(`声笺：录音标题已生成「${safeTitle}」。`);
+    return true;
+  }
+
+  async maybeAutoGenerateTitle(item) {
+    if (!item || !this.settings.autoTitle) return false;
+    const group = this.sessionItems(item);
+    if (item.sessionId && !item.isFinalPart) return false;
+    if (
+      group.some(
+        (candidate) => candidate.status === "pending" || candidate.status === "processing"
+      )
+    ) {
+      return false;
+    }
+    const baseTitle = item.sessionId
+      ? group[0]?.liveTitle || item.title
+      : item.title;
+    if (!core.isAutoRecordingTitle(baseTitle)) return false;
+    return this.generateTitle(item, { silent: true });
+  }
+
+  async summarizeItem(input, options = {}) {
+    const item = this.itemForAction(input);
+    if (!item) return false;
+    const group = this.sessionItems(item);
+    const usable = group.filter(
+      (candidate) =>
+        candidate.status === "done" && (candidate.polishedText || candidate.transcript)
+    );
+    if (!usable.length) {
+      if (!options.silent) new Notice("声笺：还没有可整理为会议纪要的转写文本。");
+      return false;
+    }
+    if (group.some((candidate) => candidate.summaryStatus === "processing")) return false;
+    if (!options.silent && !options.confirmed) {
+      const hasExisting = group.some((candidate) => candidate.meetingSummary);
+      const confirmed = await this.confirmAction({
+        title: hasExisting ? "确认重新生成会议纪要？" : "确认生成会议纪要？",
+        description: hasExisting
+          ? "重新生成会覆盖当前的会议纪要内容。"
+          : "系统会根据转写或 AI 润色内容整理会议纪要。",
+        details: [
+          "配置了 AI 文本服务时，可能会产生额外费用。",
+          "原始转写内容不会被覆盖。"
+        ],
+        confirmLabel: hasExisting ? "重新生成纪要" : "生成会议纪要",
+        dangerous: hasExisting
+      });
+      if (!confirmed) return false;
+    }
+    for (const candidate of group) {
+      candidate.summaryStatus = "processing";
+      candidate.summaryError = "";
+    }
+    await this.saveState();
+    this.refreshViews();
+    const content = usable
+      .map((candidate, index) => {
+        const partLabel = candidate.sessionId
+          ? `第 ${candidate.partIndex || index + 1} 段`
+          : candidate.title;
+        return `【${partLabel}】\n${candidate.polishedText || candidate.transcript}`;
+      })
+      .join("\n\n");
+    const title = item.liveTitle || item.title || "会议";
+    const extra = String(this.settings.summaryPrompt || "").trim();
+    const systemPrompt = extra
+      ? `${MEETING_SUMMARY_SYSTEM_PROMPT}\n\n用户补充要求：\n${extra}`
+      : MEETING_SUMMARY_SYSTEM_PROMPT;
+    const owner = usable[usable.length - 1];
+    try {
+      const summary = await this.requestChatCompletion(
+        [
+          { role: "system", content: systemPrompt },
+          {
+            role: "user",
+            content: `会议标题：${title}\n\n会议转写：\n${content}`
+          }
+        ],
+        "会议纪要服务"
+      );
+      for (const candidate of group) {
+        candidate.summaryOwner = candidate.id === owner.id;
+        candidate.meetingSummary = summary;
+        candidate.summaryStatus = "done";
+        candidate.summaryError = "";
+        await this.writeItemToNote(candidate);
+      }
+      await this.saveState();
+      this.refreshViews();
+      if (!options.silent) new Notice("声笺：会议纪要已生成并写入笔记。");
+      return true;
+    } catch (error) {
+      for (const candidate of group) {
+        candidate.summaryOwner = candidate.id === owner.id;
+        candidate.summaryStatus = "failed";
+        candidate.summaryError = readableError(error);
+        await this.writeItemToNote(candidate);
+      }
+      await this.saveState();
+      this.refreshViews();
+      if (!options.silent) new Notice(`声笺：生成会议纪要失败。${readableError(error)}`);
+      return false;
+    }
+  }
+
+  async summarizeSession(sessionId, options = {}) {
+    const item = this.queue
+      .filter((candidate) => candidate.sessionId === sessionId)
+      .sort((left, right) => (right.partIndex || 0) - (left.partIndex || 0))[0];
+    return item ? this.summarizeItem(item, options) : false;
+  }
+
+  async confirmAndProcessQueue() {
+    const pending = this.queue.filter(
+      (candidate) => candidate.status === "pending" && !candidate.audioDeleted
+    );
+    if (!pending.length) {
+      new Notice("声笺：当前没有等待处理的任务。");
+      return false;
+    }
+    const confirmed = await this.confirmAction({
+      title: `确认处理 ${pending.length} 条等待任务？`,
+      description: "将依次调用已配置的转写服务，并可能继续执行自动润色、标题或会议纪要任务。",
+      details: [
+        "转写和 AI 服务可能会产生额外费用。",
+        "处理时间取决于音频长度和网络速度。"
+      ],
+      confirmLabel: "开始处理"
+    });
+    if (!confirmed) return false;
+    await this.processQueue();
+    return true;
+  }
+
+  async processQueue() {
+    if (this.processing) return;
+    this.processing = true;
+    try {
+      while (true) {
+        const item = this.queue.find((candidate) => candidate.status === "pending");
+        if (!item) break;
+        item.status = "processing";
+        item.textDeleted = false;
+        item.error = "";
+        await this.saveState();
+        await this.writeItemToNote(item);
+        this.refreshViews();
+        try {
+          await this.transcribeItem(item);
+          item.status = "done";
+          item.completedAt = Date.now();
+          item.error = "";
+        } catch (error) {
+          item.status = "failed";
+          item.error = readableError(error);
+          console.error("Voice Inbox transcription failed", error);
+        }
+        await this.saveState();
+        await this.writeItemToNote(item);
+        this.refreshViews();
+        if (item.status === "done" && this.settings.autoPolish) {
+          await this.polishItem(item, { silent: true });
+        }
+        if (
+          item.status === "done" &&
+          this.settings.autoMeetingSummary &&
+          (!item.sessionId || item.isFinalPart)
+        ) {
+          await this.summarizeItem(item, { silent: true });
+        }
+        if (item.status === "done" && this.settings.autoTitle) {
+          await this.maybeAutoGenerateTitle(item);
+        }
+      }
+    } finally {
+      this.processing = false;
+      this.refreshViews();
+    }
+  }
+
+  async transcribeItem(item) {
+    const validationError = core.validateTranscriptionSettings(this.settings);
+    if (validationError) throw new Error(validationError);
+    const providerIds = this.usableTranscriptionProviderIds();
+    if (!providerIds.length) throw new Error(validationError || "请选择有效的转写服务。");
+    const definitions = providerIds
+      .map((providerId) => core.providerDefinition(providerId))
+      .filter(Boolean);
+    const audioFile = this.app.vault.getAbstractFileByPath(item.audioPath);
+    if (!(audioFile instanceof TFile)) throw new Error(`找不到音频文件：${item.audioPath}`);
+    const bytes = await this.app.vault.readBinary(audioFile);
+    const originalBlob = new Blob([bytes], { type: item.mimeType || mimeOfPath(item.audioPath) });
+    const originalName = basenameOf(item.audioPath);
+
+    let decoded = null;
+    let ranges = null;
+    const providerNeedsWav = definitions.some((definition) => Boolean(definition?.forceWav));
+    try {
+      decoded = await decodeAudio(bytes);
+      if (Number.isFinite(decoded?.duration) && decoded.duration > 0) {
+        const measuredMs = Math.round(decoded.duration * 1000);
+        if (measuredMs !== item.durationMs) {
+          item.durationMs = measuredMs;
+          await this.saveState();
+          this.refreshViews();
+        }
+      }
+      const providerLimits = definitions
+        .map((definition) => Number(definition?.maxSeconds) || 0)
+        .filter((limit) => limit > 0);
+      const providerLimit = providerLimits.length ? Math.min(...providerLimits) : 0;
+      if (
+        (providerLimit > 0 && decoded.duration > providerLimit) ||
+        (this.settings.splitLongAudio && decoded.duration > this.settings.segmentSeconds)
+      ) {
+        const segmentSeconds = providerLimit > 0 && decoded.duration > providerLimit
+          ? Math.min(this.settings.segmentSeconds, providerLimit)
+          : this.settings.segmentSeconds;
+        ranges = core.segmentRanges(decoded.duration, segmentSeconds, this.settings.overlapSeconds);
+      } else if (providerNeedsWav) {
+        ranges = [{ start: 0, end: decoded.duration }];
+      }
+    } catch (error) {
+      if (providerNeedsWav) {
+        throw new Error(`当前转写服务需要先把音频转换为 WAV，但本机解码失败：${readableError(error)}`);
+      }
+      console.warn("Voice Inbox could not decode audio; sending the original file", error);
+    }
+
+    const providerSignature = JSON.stringify([
+      core.providerSignature(this.settings),
+      this.settings.splitLongAudio,
+      this.settings.segmentSeconds,
+      this.settings.overlapSeconds
+    ]);
+    if (item.providerSignature && item.providerSignature !== providerSignature) {
+      item.segmentTexts = [];
+      item.transcript = "";
+      item.progress = { done: 0, total: 0 };
+      item.polishedText = "";
+      item.customSpeakerNames = [];
+      item.polishStatus = "idle";
+      item.polishError = "";
+    }
+    item.providerSignature = providerSignature;
+
+    const total = ranges ? ranges.length : 1;
+    if (!Array.isArray(item.segmentTexts)) item.segmentTexts = [];
+    if (item.progress?.total !== total || item.segmentTexts.length > total) {
+      item.segmentTexts = [];
+      item.transcript = "";
+    }
+    item.progress = { done: item.segmentTexts.length, total };
+
+    const failedProviders = new Set();
+    for (let index = item.segmentTexts.length; index < total; index += 1) {
+      let blob = originalBlob;
+      let filename = originalName;
+      if (ranges) {
+        const range = ranges[index];
+        const wav = encodeMonoWav16k(decoded, range.start, range.end, 16000);
+        blob = new Blob([wav], { type: "audio/wav" });
+        filename = `${filenameWithoutExtension(item.audioPath)}-part-${String(index + 1).padStart(3, "0")}.wav`;
+      }
+      const { text } = await this.requestTranscriptionWithFallback(
+        blob,
+        filename,
+        providerIds,
+        failedProviders
+      );
+      item.segmentTexts[index] = core.mergeTranscriptParts([text]);
+      item.progress.done = index + 1;
+      item.transcript = core.mergeTranscriptParts(item.segmentTexts);
+      await this.saveState();
+      await this.writeItemToNote(item);
+      this.refreshViews();
+    }
+    item.transcript = core.mergeTranscriptParts(item.segmentTexts);
+    if (!item.transcript) throw new Error("转写服务返回了空文本。");
+    if (item.liveDraft) {
+      item.liveDraft = "";
+      await this.saveState();
+      await this.writeItemToNote(item);
+    }
+  }
+
+  async sendHttpRequest({ url, method = "POST", headers = {}, contentType, body, serviceName }) {
+    const request = { url, method, headers, throw: false };
+    if (contentType) request.contentType = contentType;
+    if (body !== undefined) {
+      request.body = body instanceof Uint8Array
+        ? body.buffer.slice(body.byteOffset, body.byteOffset + body.byteLength)
+        : body;
+    }
+    let response;
+    try {
+      response = await requestUrl(request);
+    } catch (error) {
+      throw new Error(`无法连接${serviceName}：${readableError(error)}`);
+    }
+    const text = responseBodyText(response);
+    if (response.status < 200 || response.status >= 300) {
+      const detail = compactErrorDetail(text);
+      throw new Error(`${serviceName}返回 HTTP ${response.status}${detail ? `：${detail}` : ""}`);
+    }
+    return { response, text, json: parseJsonText(text) };
+  }
+
+  async requestMultipartTranscription(blob, filename, config, options = {}) {
+    const endpoint = options.endpoint;
+    const serviceName = options.serviceName || "转写服务";
+    const boundary = `----voice-inbox-${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+    const fields = [
+      { name: "file", blob, filename, contentType: blob.type || "application/octet-stream" }
+    ];
+    if (options.whisperCpp) {
+      fields.push({ name: "response_format", value: "json" });
+      fields.push({ name: "temperature", value: "0" });
+    } else {
+      fields.push({ name: "model", value: String(config.model || "").trim() });
+      fields.push({ name: "response_format", value: "json" });
+    }
+    if (String(config.language || "").trim()) {
+      fields.push({ name: "language", value: String(config.language).trim() });
+    }
+    if (String(config.prompt || "").trim()) {
+      fields.push({ name: "prompt", value: String(config.prompt).trim() });
+    }
+    const body = await createMultipartBody(fields, boundary);
+    const headers = {};
+    if (String(config.apiKey || "").trim()) {
+      headers.Authorization = `Bearer ${String(config.apiKey).trim()}`;
+    }
+    const { text } = await this.sendHttpRequest({
+      url: endpoint,
+      method: "POST",
+      headers,
+      contentType: `multipart/form-data; boundary=${boundary}`,
+      body,
+      serviceName
+    });
+    return parseTranscriptionResponse(text);
+  }
+
+  async requestXiaomiMimo(blob, config) {
+    const baseUrl = String(config.baseUrl || "").trim().replace(/\/+$/g, "");
+    const audio = arrayBufferToBase64(await blob.arrayBuffer());
+    const mimeType = blob.type || "audio/wav";
+    const payload = {
+      model: String(config.model || "").trim(),
+      stream: false,
+      messages: [
+        {
+          role: "user",
+          content: [
+            {
+              type: "input_audio",
+              input_audio: { data: `data:${mimeType};base64,${audio}` }
+            }
+          ]
+        }
+      ],
+      asr_options: { language: String(config.language || "auto").trim() || "auto" }
+    };
+    const { text, json } = await this.sendHttpRequest({
+      url: `${baseUrl}/chat/completions`,
+      headers: { Authorization: `Bearer ${String(config.apiKey || "").trim()}` },
+      contentType: "application/json",
+      body: JSON.stringify(payload),
+      serviceName: "小米 MiMo 语音识别"
+    });
+    const content = json?.choices?.[0]?.message?.content;
+    if (Array.isArray(content)) {
+      return content.map((part) => (typeof part === "string" ? part : part?.text || "")).join(" ").trim();
+    }
+    return typeof content === "string" ? content : extractTextDeep(json) || parseTranscriptionResponse(text);
+  }
+
+  async requestCloudflare(blob, config) {
+    const accountId = encodeURIComponent(String(config.accountId || "").trim());
+    const model = String(config.model || "").trim().replace(/^\/+/, "");
+    const endpoint = `https://api.cloudflare.com/client/v4/accounts/${accountId}/ai/run/${model}`;
+    const payload = { audio: arrayBufferToBase64(await blob.arrayBuffer()), task: "transcribe" };
+    if (String(config.language || "").trim()) payload.language = String(config.language).trim();
+    if (String(config.prompt || "").trim()) payload.initial_prompt = String(config.prompt).trim();
+    const { json, text } = await this.sendHttpRequest({
+      url: endpoint,
+      headers: { Authorization: `Bearer ${String(config.apiKey || "").trim()}` },
+      contentType: "application/json",
+      body: JSON.stringify(payload),
+      serviceName: "Cloudflare Workers AI"
+    });
+    if (json?.success === false) {
+      const detail = (json.errors || []).map((item) => item.message || JSON.stringify(item)).join("；");
+      throw new Error(`Cloudflare Workers AI 拒绝了请求${detail ? `：${detail}` : ""}`);
+    }
+    const result = json?.result;
+    if (typeof result === "string") return result;
+    if (typeof result?.text === "string") return result.text;
+    return extractTextDeep(result) || parseTranscriptionResponse(text);
+  }
+
+  async requestDoubao(blob, config) {
+    const requestId = crypto.randomUUID ? crypto.randomUUID() : `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    const headers = {
+      "X-Api-Key": String(config.apiKey || "").trim(),
+      "X-Api-Resource-Id": String(config.resourceId || "").trim(),
+      "X-Api-Request-Id": requestId,
+      "X-Api-Sequence": "-1"
+    };
+    const bytes = new Uint8Array(await blob.arrayBuffer());
+    const { response, text, json } = await this.sendHttpRequest({
+      url: "https://openspeech.bytedance.com/api/v3/auc/bigmodel/recognize/flash",
+      headers,
+      contentType: blob.type || "audio/wav",
+      body: bytes,
+      serviceName: "豆包语音识别"
+    });
+    const responseHeaders = response.headers || {};
+    const statusCode =
+      responseHeaders["x-api-status-code"] || responseHeaders["X-Api-Status-Code"] || "";
+    if (statusCode && String(statusCode) !== "20000000") {
+      const message =
+        responseHeaders["x-api-message"] || responseHeaders["X-Api-Message"] || compactErrorDetail(text);
+      throw new Error(`豆包语音识别失败（${statusCode}）${message ? `：${message}` : ""}`);
+    }
+    if (typeof json?.result?.text === "string") return json.result.text;
+    return extractTextDeep(json?.result || json) || parseTranscriptionResponse(text);
+  }
+
+  normalizeAzureEndpoint(endpoint) {
+    const value = String(endpoint || "").trim().replace(/\/+$/g, "");
+    if (/\/speech\/recognition\//i.test(value)) return value;
+    return `${value}/speech/recognition/conversation/cognitiveservices/v1`;
+  }
+
+  async requestAzure(blob, config) {
+    const endpoint = this.normalizeAzureEndpoint(config.endpoint);
+    const language = String(config.locales || "zh-CN").split(/[,;]/)[0].trim() || "zh-CN";
+    const separator = endpoint.includes("?") ? "&" : "?";
+    const url = `${endpoint}${separator}language=${encodeURIComponent(language)}&format=simple`;
+    const bytes = new Uint8Array(await blob.arrayBuffer());
+    const { text, json } = await this.sendHttpRequest({
+      url,
+      headers: { "Ocp-Apim-Subscription-Key": String(config.subscriptionKey || "").trim() },
+      contentType: "audio/wav",
+      body: bytes,
+      serviceName: "Azure Speech"
+    });
+    if (json) {
+      if (["Success", "Recognized"].includes(json.RecognitionStatus) || json.DisplayText) {
+        return String(json.DisplayText || json.NBest?.[0]?.Display || "").trim();
+      }
+      if (json.RecognitionStatus === "NoMatch") return "";
+      if (json.RecognitionStatus) {
+        throw new Error(`Azure Speech 未完成识别：${json.RecognitionStatus}`);
+      }
+    }
+    return parseTranscriptionResponse(text);
+  }
+
+  async getGoogleAccessToken(config) {
+    if (String(config.accessToken || "").trim()) return String(config.accessToken).trim();
+    const account = JSON.parse(String(config.serviceAccountJson || ""));
+    if (
+      this.googleTokenCache &&
+      this.googleTokenCache.email === account.client_email &&
+      this.googleTokenCache.expiresAt > Date.now() + 60000
+    ) {
+      return this.googleTokenCache.token;
+    }
+    const now = Math.floor(Date.now() / 1000);
+    const header = base64UrlFromText(JSON.stringify({ alg: "RS256", typ: "JWT" }));
+    const claim = base64UrlFromText(
+      JSON.stringify({
+        iss: account.client_email,
+        scope: "https://www.googleapis.com/auth/cloud-platform",
+        aud: "https://oauth2.googleapis.com/token",
+        iat: now,
+        exp: now + 3600
+      })
+    );
+    const unsigned = `${header}.${claim}`;
+    const key = await crypto.subtle.importKey(
+      "pkcs8",
+      pemToArrayBuffer(account.private_key),
+      { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" },
+      false,
+      ["sign"]
+    );
+    const signature = await crypto.subtle.sign(
+      "RSASSA-PKCS1-v1_5",
+      key,
+      new TextEncoder().encode(unsigned)
+    );
+    const assertion = `${unsigned}.${base64UrlFromBytes(new Uint8Array(signature))}`;
+    const form = new URLSearchParams({
+      grant_type: "urn:ietf:params:oauth:grant-type:jwt-bearer",
+      assertion
+    }).toString();
+    const { text, json } = await this.sendHttpRequest({
+      url: "https://oauth2.googleapis.com/token",
+      contentType: "application/x-www-form-urlencoded",
+      body: form,
+      serviceName: "Google OAuth"
+    });
+    const token = json?.access_token || "";
+    if (!token) throw new Error(`Google OAuth 没有返回 access_token：${compactErrorDetail(text)}`);
+    const expiresIn = Number(json.expires_in) || 3600;
+    this.googleTokenCache = {
+      email: account.client_email,
+      token,
+      expiresAt: Date.now() + expiresIn * 1000
+    };
+    return token;
+  }
+
+  async requestGoogleSpeech(blob, config) {
+    const token = await this.getGoogleAccessToken(config);
+    const audio = arrayBufferToBase64(await blob.arrayBuffer());
+    const recognitionConfig = {
+      encoding: "LINEAR16",
+      sampleRateHertz: 16000,
+      languageCode: String(config.languageCode || "zh-CN").trim(),
+      enableAutomaticPunctuation: config.enableAutomaticPunctuation !== false,
+      audioChannelCount: clamp(Number(config.audioChannelCount) || 1, 1, 2)
+    };
+    const model = String(config.model || "").trim();
+    if (model && model !== "default") recognitionConfig.model = model;
+    const headers = { Authorization: `Bearer ${token}` };
+    if (String(config.quotaProjectId || "").trim()) {
+      headers["x-goog-user-project"] = String(config.quotaProjectId).trim();
+    }
+    const { text, json } = await this.sendHttpRequest({
+      url: "https://speech.googleapis.com/v1/speech:recognize",
+      headers,
+      contentType: "application/json",
+      body: JSON.stringify({ config: recognitionConfig, audio: { content: audio } }),
+      serviceName: "Google Cloud Speech-to-Text"
+    });
+    const alternatives = json?.results?.flatMap((result) => result.alternatives || []) || [];
+    const transcript = alternatives.map((alternative) => alternative.transcript || "").filter(Boolean).join("\n");
+    return transcript || extractTextDeep(json?.results || json) || parseTranscriptionResponse(text);
+  }
+
+  async requestGemini(blob, config) {
+    const model = String(config.model || "").trim().replace(/^models\//, "");
+    const audio = arrayBufferToBase64(await blob.arrayBuffer());
+    const language = String(config.language || "").trim();
+    const instruction = language
+      ? `请准确转写这段音频，保留原有表达，不要总结。语言：${language}。只返回转写文本。`
+      : "请准确转写这段音频，保留原有表达，不要总结。只返回转写文本。";
+    const payload = {
+      contents: [
+        {
+          role: "user",
+          parts: [
+            {
+              inline_data: {
+                mime_type: blob.type || "audio/wav",
+                data: audio
+              }
+            },
+            { text: instruction }
+          ]
+        }
+      ],
+      generationConfig: { temperature: 0 }
+    };
+    const { text, json } = await this.sendHttpRequest({
+      url: `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`,
+      headers: { "x-goog-api-key": String(config.apiKey || "").trim() },
+      contentType: "application/json",
+      body: JSON.stringify(payload),
+      serviceName: "Google Gemini"
+    });
+    if (json?.promptFeedback?.blockReason) {
+      throw new Error(`Gemini 拒绝了这段音频：${json.promptFeedback.blockReason}`);
+    }
+    const candidate = json?.candidates?.[0];
+    const parts = candidate?.content?.parts || [];
+    const transcript = parts.map((part) => (typeof part.text === "string" ? part.text : "")).join("").trim();
+    if (transcript) return transcript;
+    const finishReason = candidate?.finishReason;
+    if (finishReason && finishReason !== "STOP") {
+      throw new Error(`Gemini 未完成转写：${finishReason}`);
+    }
+    return extractTextDeep(json) || parseTranscriptionResponse(text);
+  }
+
+  async requestTencent(blob, config) {
+    if (!crypto?.subtle) throw new Error("当前环境缺少 Web Crypto，无法生成腾讯云请求签名。");
+    const bytes = new Uint8Array(await blob.arrayBuffer());
+    const endpoint = "asr.tencentcloudapi.com";
+    const action = "SentenceRecognition";
+    const version = "2019-06-14";
+    const service = "asr";
+    const timestamp = Math.floor(Date.now() / 1000);
+    const date = new Date(timestamp * 1000).toISOString().slice(0, 10);
+    const contentType = "application/json; charset=utf-8";
+    const payload = JSON.stringify({
+      EngSerViceType: String(config.engineModelType || "").trim(),
+      SourceType: 1,
+      VoiceFormat: "wav",
+      Data: arrayBufferToBase64(bytes),
+      DataLen: bytes.length,
+      ChannelNum: Number(config.channelNum) || 1,
+      ProjectId: 0,
+      SubServiceType: 2
+    });
+    const canonicalHeaders = [
+      `content-type:${contentType}`,
+      `host:${endpoint}`,
+      `x-tc-action:${action.toLowerCase()}`
+    ].join("\n");
+    const signedHeaders = "content-type;host;x-tc-action";
+    const canonicalRequest = [
+      "POST",
+      "/",
+      "",
+      canonicalHeaders,
+      "",
+      signedHeaders,
+      await sha256Hex(payload)
+    ].join("\n");
+    const credentialScope = `${date}/${service}/tc3_request`;
+    const stringToSign = [
+      "TC3-HMAC-SHA256",
+      String(timestamp),
+      credentialScope,
+      await sha256Hex(canonicalRequest)
+    ].join("\n");
+    const secretDate = await hmacSha256(
+      new TextEncoder().encode(`TC3${String(config.secretKey || "").trim()}`),
+      date
+    );
+    const secretService = await hmacSha256(secretDate, service);
+    const secretSigning = await hmacSha256(secretService, "tc3_request");
+    const signatureBytes = await hmacSha256(secretSigning, stringToSign);
+    const signature = Array.from(signatureBytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
+    const authorization =
+      `TC3-HMAC-SHA256 Credential=${String(config.secretId || "").trim()}/${credentialScope}, ` +
+      `SignedHeaders=${signedHeaders}, Signature=${signature}`;
+    const { text, json } = await this.sendHttpRequest({
+      url: `https://${endpoint}`,
+      headers: {
+        Authorization: authorization,
+        "X-TC-Action": action,
+        "X-TC-Version": version,
+        "X-TC-Timestamp": String(timestamp),
+        "X-TC-Region": String(config.region || "").trim()
+      },
+      contentType,
+      body: payload,
+      serviceName: "腾讯云语音识别"
+    });
+    if (json?.Response?.Error) {
+      const error = json.Response.Error;
+      throw new Error(`腾讯云语音识别失败（${error.Code || "未知错误"}）：${error.Message || ""}`);
+    }
+    const result = json?.Response?.Result;
+    if (typeof result === "string") return result;
+    return extractTextDeep(result || json?.Response) || parseTranscriptionResponse(text);
+  }
+
+  async requestAliyun(blob, filename, config) {
+    const apiKey = String(config.apiKey || "").trim();
+    const model = String(config.model || "paraformer-v2").trim();
+    const authHeaders = { Authorization: `Bearer ${apiKey}` };
+    const policyUrl =
+      `https://dashscope.aliyuncs.com/api/v1/uploads?action=getPolicy&model=${encodeURIComponent(model)}`;
+    const policyResponse = await this.sendHttpRequest({
+      url: policyUrl,
+      method: "GET",
+      headers: authHeaders,
+      serviceName: "阿里云百炼"
+    });
+    const policy = policyResponse.json?.data || policyResponse.json?.output || policyResponse.json;
+    if (!policy?.upload_host || !policy?.upload_dir || !policy?.oss_access_key_id) {
+      throw new Error(`阿里云百炼没有返回有效的临时上传凭证：${compactErrorDetail(policyResponse.text)}`);
+    }
+    const objectKey = `${String(policy.upload_dir).replace(/\/+$/g, "")}/${Date.now()}-${filename}`;
+    const boundary = `----voice-inbox-aliyun-${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+    const uploadFields = [
+      { name: "key", value: objectKey },
+      { name: "OSSAccessKeyId", value: policy.oss_access_key_id },
+      { name: "Signature", value: policy.signature || "" },
+      { name: "policy", value: policy.policy || "" },
+      { name: "success_action_status", value: "200" }
+    ];
+    if (policy.x_oss_object_acl) uploadFields.push({ name: "x-oss-object-acl", value: policy.x_oss_object_acl });
+    if (policy.x_oss_forbid_overwrite !== undefined) {
+      uploadFields.push({ name: "x-oss-forbid-overwrite", value: String(policy.x_oss_forbid_overwrite) });
+    }
+    if (policy.security_token) uploadFields.push({ name: "x-oss-security-token", value: policy.security_token });
+    uploadFields.push({
+      name: "file",
+      blob,
+      filename,
+      contentType: blob.type || "audio/wav"
+    });
+    const uploadBody = await createMultipartBody(uploadFields, boundary);
+    await this.sendHttpRequest({
+      url: policy.upload_host,
+      contentType: `multipart/form-data; boundary=${boundary}`,
+      body: uploadBody,
+      serviceName: "阿里云临时文件上传"
+    });
+
+    const hints = String(config.languageHints || "")
+      .split(/[,\s]+/)
+      .map((value) => value.trim())
+      .filter(Boolean);
+    const parameters = {};
+    if (hints.length > 0) parameters.language_hints = hints;
+    if (String(config.vocabularyId || "").trim()) {
+      parameters.vocabulary_id = String(config.vocabularyId).trim();
+    }
+    const taskResponse = await this.sendHttpRequest({
+      url: "https://dashscope.aliyuncs.com/api/v1/services/audio/asr/transcription",
+      headers: {
+        ...authHeaders,
+        "X-DashScope-Async": "enable",
+        "X-DashScope-OssResourceResolve": "enable"
+      },
+      contentType: "application/json",
+      body: JSON.stringify({
+        model,
+        input: { file_urls: [`oss://${objectKey}`] },
+        parameters
+      }),
+      serviceName: "阿里云百炼"
+    });
+    const taskId = taskResponse.json?.output?.task_id || taskResponse.json?.output?.taskId;
+    if (!taskId) {
+      throw new Error(`阿里云百炼没有返回任务 ID：${compactErrorDetail(taskResponse.text)}`);
+    }
+
+    let taskOutput = null;
+    for (let attempt = 0; attempt < 240; attempt += 1) {
+      await new Promise((resolve) => window.setTimeout(resolve, attempt === 0 ? 500 : 1500));
+      const task = await this.sendHttpRequest({
+        url: `https://dashscope.aliyuncs.com/api/v1/tasks/${encodeURIComponent(taskId)}`,
+        method: "GET",
+        headers: authHeaders,
+        serviceName: "阿里云百炼"
+      });
+      taskOutput = task.json?.output || {};
+      const status = String(taskOutput.task_status || "").toUpperCase();
+      if (status === "SUCCEEDED") break;
+      if (["FAILED", "CANCELED", "CANCELLED", "UNKNOWN"].includes(status)) {
+        const detail = taskOutput.message || taskOutput.code || compactErrorDetail(task.text);
+        throw new Error(`阿里云百炼任务失败（${status}）${detail ? `：${detail}` : ""}`);
+      }
+      if (attempt === 239) throw new Error("阿里云百炼任务轮询超时。");
+    }
+
+    const results = taskOutput?.results || taskOutput?.result || [];
+    const entries = Array.isArray(results) ? results : [results];
+    const transcripts = [];
+    for (const entry of entries) {
+      if (entry?.subtask_status && String(entry.subtask_status).toUpperCase() !== "SUCCEEDED") {
+        const reason = entry.message || entry.code || entry.subtask_status;
+        throw new Error(`阿里云百炼子任务失败：${reason}`);
+      }
+      if (entry?.transcription_url) {
+        const transcriptResponse = await this.sendHttpRequest({
+          url: entry.transcription_url,
+          method: "GET",
+          serviceName: "阿里云百炼转写结果"
+        });
+        const json = transcriptResponse.json;
+        const transcript =
+          (json?.transcripts || [])
+            .map((item) => item.text || item.transcript || "")
+            .filter(Boolean)
+            .join("\n")
+            .trim() ||
+          extractTextDeep(json) ||
+          parseTranscriptionResponse(transcriptResponse.text);
+        if (transcript) transcripts.push(transcript);
+      } else {
+        const transcript = extractTextDeep(entry);
+        if (transcript) transcripts.push(transcript);
+      }
+    }
+    return transcripts.join("\n").trim();
+  }
+
+  async requestLocalNative(blob, config) {
+    let childProcess;
+    let fs;
+    let os;
+    let path;
+    try {
+      childProcess = require("child_process");
+      fs = require("fs/promises");
+      os = require("os");
+      path = require("path");
+    } catch (error) {
+      throw new Error(`当前环境无法调用本地命令：${readableError(error)}`);
+    }
+    if (typeof childProcess.execFile !== "function") {
+      throw new Error("当前环境不支持启动本地 whisper.cpp 进程。");
+    }
+    const workDirectory = os.tmpdir();
+    const token = `voice-inbox-${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+    const inputPath = path.join(workDirectory, `${token}.wav`);
+    const outputPrefix = path.join(workDirectory, token);
+    const outputTextPath = `${outputPrefix}.txt`;
+    await fs.writeFile(inputPath, Buffer.from(await blob.arrayBuffer()));
+    const language = String(config.language || "zh").trim() || "auto";
+    const args = [
+      "-m",
+      String(config.modelId || "").trim(),
+      "-f",
+      inputPath,
+      "-l",
+      language,
+      "-otxt",
+      "-of",
+      outputPrefix,
+      "-np"
+    ];
+    if (String(config.prompt || "").trim()) args.push("--prompt", String(config.prompt).trim());
+    try {
+      await new Promise((resolve, reject) => {
+        childProcess.execFile(
+          String(config.sidecarPath || "").trim(),
+          args,
+          { timeout: 600000, maxBuffer: 16 * 1024 * 1024 },
+          (error, stdout, stderr) => {
+            if (error) {
+              const detail = readableError(error) || String(stderr || "").trim();
+              reject(new Error(`本地 whisper.cpp 转写失败：${detail}`));
+              return;
+            }
+            resolve({ stdout, stderr });
+          }
+        );
+      });
+      return String(await fs.readFile(outputTextPath, "utf8")).trim();
+    } finally {
+      await Promise.all(
+        [inputPath, outputTextPath].map((filePath) => fs.rm(filePath, { force: true }).catch(() => {}))
+      );
+    }
+  }
+
+  async requestTranscription(blob, filename, providerIdOverride = null) {
+    const providerId = providerIdOverride || this.settings.provider;
+    const config = core.providerConfig(this.settings, providerId);
+    const validationError = core.validateProviderConfig(providerId, config);
+    if (validationError) throw new Error(validationError);
+    if (providerId === "whisper-cpp") {
+      return this.requestMultipartTranscription(blob, filename, config, {
+        endpoint: String(config.baseUrl || "").trim(),
+        serviceName: "本地 whisper.cpp",
+        whisperCpp: true
+      });
+    }
+    if (providerId === "openai-compatible") {
+      return this.requestMultipartTranscription(blob, filename, config, {
+        endpoint: core.normalizeOpenAIEndpoint(config.baseUrl),
+        serviceName: "OpenAI 兼容转写服务"
+      });
+    }
+    if (providerId === "siliconFlow") {
+      return this.requestMultipartTranscription(blob, filename, config, {
+        endpoint: core.normalizeOpenAIEndpoint(config.baseUrl),
+        serviceName: "硅基流动"
+      });
+    }
+    if (providerId === "openaiOfficial") {
+      return this.requestMultipartTranscription(blob, filename, config, {
+        endpoint: "https://api.openai.com/v1/audio/transcriptions",
+        serviceName: "OpenAI 官方"
+      });
+    }
+    if (providerId === "localOpenAiCompatible") {
+      return this.requestMultipartTranscription(blob, filename, config, {
+        endpoint: core.normalizeOpenAIEndpoint(config.endpoint),
+        serviceName: "本地 OpenAI 兼容服务"
+      });
+    }
+    if (providerId === "magpie") {
+      return this.requestMultipartTranscription(blob, filename, config, {
+        endpoint: core.normalizeOpenAIEndpoint(config.baseUrl),
+        serviceName: "Magpie"
+      });
+    }
+    if (providerId === "mimoAsr") return this.requestXiaomiMimo(blob, config);
+    if (providerId === "cloudflareWorkersAi") return this.requestCloudflare(blob, config);
+    if (providerId === "volcengineAsr") return this.requestDoubao(blob, config);
+    if (providerId === "azureSpeech") return this.requestAzure(blob, config);
+    if (providerId === "googleSpeechV1") return this.requestGoogleSpeech(blob, config);
+    if (providerId === "geminiAudio") return this.requestGemini(blob, config);
+    if (providerId === "tencentAsr") return this.requestTencent(blob, config);
+    if (providerId === "aliyunDashScopeAsr") return this.requestAliyun(blob, filename, config);
+    if (providerId === "localNativeAsr") return this.requestLocalNative(blob, config);
+    throw new Error(`尚未实现转写服务：${providerId}`);
+  }
+
+  async requestTranscriptionWithFallback(blob, filename, providerIds, failedProviders) {
+    const errors = [];
+    for (const providerId of providerIds) {
+      if (failedProviders?.has(providerId)) continue;
+      try {
+        const text = await this.requestTranscription(blob, filename, providerId);
+        return { text, providerId };
+      } catch (error) {
+        failedProviders?.add(providerId);
+        const label = core.providerDefinition(providerId)?.label || providerId;
+        errors.push(`${label}：${readableError(error)}`);
+        console.warn(`Voice Inbox transcription failed with ${providerId}`, error);
+      }
+    }
+    throw new Error(`所有转写服务均失败。${errors.join("；")}`);
+  }
+
+  usableTranscriptionProviderIds() {
+    return core
+      .transcriptionServiceIds(this.settings)
+      .filter(
+        (providerId) =>
+          core.validateProviderConfig(
+            providerId,
+            core.providerConfig(this.settings, providerId)
+          ) === ""
+      );
+  }
+
+  isManagedAudioPath(path) {
+    const folder = core.normalizeFolder(this.settings.audioFolder);
+    if (!folder) return false;
+    const normalized = normalizePath(String(path || ""));
+    return normalized === folder || normalized.startsWith(`${folder}/`);
+  }
+
+  async updateRecordingTags(id, tags) {
+    const item = this.queue.find((candidate) => candidate.id === id);
+    if (!item) return;
+    const next = core.normalizeRecordingTags(tags);
+    if (JSON.stringify(next) === JSON.stringify(core.normalizeRecordingTags(item.tags))) return;
+    item.tags = next;
+    await this.saveState();
+    this.refreshViews();
+  }
+
+  async deleteQueueItem(id) {
+    await this.deleteQueueItems([id]);
+  }
+
+  confirmAction(options = {}) {
+    if (typeof document === "undefined" || !document.body) {
+      return Promise.resolve(true);
+    }
+    return new Promise((resolve) => {
+      document.querySelector(".voice-inbox-confirm-dialog-overlay")?.remove();
+      const overlay = document.createElement("div");
+      overlay.className = "voice-inbox-confirm-dialog-overlay";
+      const dialog = document.createElement("div");
+      dialog.className = "voice-inbox-confirm-dialog";
+      dialog.setAttribute("role", "alertdialog");
+      dialog.setAttribute("aria-modal", "true");
+      dialog.setAttribute("aria-label", options.title || "确认操作");
+
+      const title = document.createElement("h3");
+      title.textContent = options.title || "确认操作";
+      const description = document.createElement("p");
+      description.textContent = options.description || "请确认是否继续。";
+      dialog.append(title, description);
+
+      const details = Array.isArray(options.details)
+        ? options.details.filter(Boolean)
+        : [];
+      if (details.length) {
+        const list = document.createElement("ul");
+        list.className = "voice-inbox-confirm-dialog-details";
+        for (const detail of details) {
+          const row = document.createElement("li");
+          row.textContent = detail;
+          list.appendChild(row);
+        }
+        dialog.appendChild(list);
+      }
+
+      const actions = document.createElement("div");
+      actions.className = "voice-inbox-confirm-dialog-actions";
+      const cancel = document.createElement("button");
+      cancel.type = "button";
+      cancel.className = "voice-inbox-confirm-dialog-cancel";
+      cancel.textContent = options.cancelLabel || "取消";
+      const confirm = document.createElement("button");
+      confirm.type = "button";
+      confirm.className = `voice-inbox-confirm-dialog-confirm${
+        options.dangerous ? " is-danger" : ""
+      }`;
+      confirm.textContent = options.confirmLabel || "确认";
+      actions.append(cancel, confirm);
+      dialog.appendChild(actions);
+      overlay.appendChild(dialog);
+
+      let settled = false;
+      const close = (result) => {
+        if (settled) return;
+        settled = true;
+        overlay.remove();
+        resolve(result);
+      };
+      cancel.addEventListener("click", () => close(false));
+      confirm.addEventListener("click", () => close(true));
+      overlay.addEventListener("click", (event) => {
+        if (event.target === overlay) close(false);
+      });
+      overlay.addEventListener("keydown", (event) => {
+        if (event.key !== "Escape") return;
+        event.preventDefault();
+        close(false);
+      });
+      document.body.appendChild(overlay);
+      cancel.focus();
+    });
+  }
+
+  chooseDeleteScope(items, skippedCount = 0) {
+    if (typeof document === "undefined" || !document.body) {
+      return Promise.resolve("all");
+    }
+    return new Promise((resolve) => {
+      document.querySelector(".voice-inbox-delete-dialog-overlay")?.remove();
+      const overlay = document.createElement("div");
+      overlay.className = "voice-inbox-delete-dialog-overlay";
+      const dialog = document.createElement("div");
+      dialog.className = "voice-inbox-delete-dialog";
+      dialog.setAttribute("role", "dialog");
+      dialog.setAttribute("aria-modal", "true");
+      dialog.setAttribute("aria-label", "选择删除范围");
+
+      const title = document.createElement("h3");
+      title.textContent = "选择删除范围";
+      const description = document.createElement("p");
+      const target =
+        items.length === 1
+          ? `“${items[0].title || "当前录音"}”`
+          : `选中的 ${items.length} 条录音`;
+      description.textContent = `请选择对${target}执行的操作。${
+        skippedCount ? `另有 ${skippedCount} 条正在转写，本次会跳过。` : ""
+      }`;
+
+      const options = document.createElement("div");
+      options.className = "voice-inbox-delete-dialog-options";
+      const choices = [
+        {
+          scope: "audio",
+          label: "只删除录音",
+          description: "删除音频文件，保留转写内容、AI 润色、会议纪要和标签。"
+        },
+        {
+          scope: "text",
+          label: "只删除文本",
+          description: "清除转写、AI 润色和会议纪要，保留音频以便重新转写。"
+        },
+        {
+          scope: "all",
+          label: "全部删除",
+          description: "同时删除音频文件、文本和转写队列记录。"
+        }
+      ];
+      const close = (scope) => {
+        overlay.remove();
+        resolve(scope);
+      };
+      for (const choice of choices) {
+        const option = document.createElement("button");
+        option.type = "button";
+        option.className = `voice-inbox-delete-dialog-option is-${choice.scope}`;
+        option.dataset.deleteScope = choice.scope;
+        const heading = document.createElement("span");
+        heading.className = "voice-inbox-delete-dialog-option-title";
+        heading.textContent = choice.label;
+        const detail = document.createElement("span");
+        detail.className = "voice-inbox-delete-dialog-option-description";
+        detail.textContent = choice.description;
+        option.append(heading, detail);
+        option.addEventListener("click", () => close(choice.scope));
+        options.appendChild(option);
+      }
+
+      const cancel = document.createElement("button");
+      cancel.type = "button";
+      cancel.className = "voice-inbox-delete-dialog-cancel";
+      cancel.textContent = "取消";
+      cancel.addEventListener("click", () => close(null));
+      dialog.append(title, description, options, cancel);
+      overlay.appendChild(dialog);
+      overlay.addEventListener("click", (event) => {
+        if (event.target === overlay) close(null);
+      });
+      overlay.addEventListener("keydown", (event) => {
+        if (event.key !== "Escape") return;
+        event.preventDefault();
+        close(null);
+      });
+      document.body.appendChild(overlay);
+      options.querySelector("button")?.focus();
+    });
+  }
+
+  async deleteQueueItems(ids) {
+    const requestedIds = new Set(
+      (Array.isArray(ids) ? ids : [ids]).map((id) => String(id || "")).filter(Boolean)
+    );
+    const items = this.queue.filter((candidate) => requestedIds.has(candidate.id));
+    if (!items.length) return { deleted: 0, skipped: 0, cancelled: false };
+    const processing = items.filter((item) => item.status === "processing");
+    const removable = items.filter((item) => item.status !== "processing");
+    if (!removable.length) {
+      new Notice("声笺：选中的任务正在转写，请等待完成后再删除。");
+      return { deleted: 0, skipped: processing.length, cancelled: false };
+    }
+    const scope = await this.chooseDeleteScope(removable, processing.length);
+    if (!scope) return { deleted: 0, skipped: 0, cancelled: true };
+    const targetDescription =
+      removable.length === 1
+        ? `“${removable[0].title || "当前录音"}”`
+        : `选中的 ${removable.length} 条录音`;
+    const confirmationByScope = {
+      audio: {
+        title: "确认只删除录音？",
+        description: `将永久删除${targetDescription}的音频文件，删除后无法恢复。`,
+        details: [
+          "转写内容、AI 润色、会议纪要和标签会保留。",
+          "列表中会继续保留文本记录。"
+        ],
+        confirmLabel: "确认删除录音"
+      },
+      text: {
+        title: "确认只删除文本？",
+        description: `将清除${targetDescription}的转写、AI 润色和会议纪要。`,
+        details: [
+          "音频文件会保留。",
+          "之后可以从录音列表点击“重新转写”。"
+        ],
+        confirmLabel: "确认删除文本"
+      },
+      all: {
+        title: "确认全部删除？",
+        description: `将永久删除${targetDescription}的音频、文本和队列记录。`,
+        details: [
+          "对应笔记区块也会一并移除。",
+          "此操作无法恢复。"
+        ],
+        confirmLabel: "确认全部删除"
+      }
+    };
+    const confirmed = await this.confirmAction({
+      ...confirmationByScope[scope],
+      dangerous: true
+    });
+    if (!confirmed) return { deleted: 0, skipped: 0, cancelled: true };
+
+    let noteFailures = 0;
+    let audioFailures = 0;
+    let changed = 0;
+
+    if (scope === "all") {
+      this.queue = this.queue.filter(
+        (candidate) => !removable.some((item) => item.id === candidate.id)
+      );
+      const noteGroups = new Map();
+      for (const item of removable) {
+        const notePath = normalizePath(item.notePath);
+        if (!notePath) continue;
+        const group = noteGroups.get(notePath) || [];
+        group.push(item.id);
+        noteGroups.set(notePath, group);
+      }
+      for (const [notePath, noteItemIds] of noteGroups) {
+        try {
+          const noteFile = this.app.vault.getAbstractFileByPath(notePath);
+          if (!(noteFile instanceof TFile)) continue;
+          const text = await this.app.vault.read(noteFile);
+          let next = text;
+          for (const id of noteItemIds) next = core.removeQueueItemMarkdown(next, id);
+          if (next !== text) await this.app.vault.modify(noteFile, next);
+        } catch (error) {
+          noteFailures += 1;
+          console.error("Voice Inbox failed to remove queue note blocks", error);
+        }
+      }
+
+      const audioPaths = new Set(
+        removable
+          .filter((item) => !item.audioDeleted)
+          .map((item) => normalizePath(item.audioPath))
+          .filter(Boolean)
+      );
+      for (const audioPath of audioPaths) {
+        const audioFile = this.app.vault.getAbstractFileByPath(audioPath);
+        if (!(audioFile instanceof TFile)) continue;
+        try {
+          await this.app.vault.delete(audioFile, true);
+        } catch (error) {
+          audioFailures += 1;
+          console.error("Voice Inbox failed to delete audio file", error);
+        }
+      }
+      changed = removable.length;
+    } else if (scope === "audio") {
+      const removablePaths = new Set(
+        removable
+          .filter((item) => !item.audioDeleted)
+          .map((item) => normalizePath(item.audioPath))
+          .filter(Boolean)
+      );
+      const deletedPaths = new Set();
+      for (const audioPath of removablePaths) {
+        const audioFile = this.app.vault.getAbstractFileByPath(audioPath);
+        if (!(audioFile instanceof TFile)) {
+          deletedPaths.add(audioPath);
+          continue;
+        }
+        try {
+          await this.app.vault.delete(audioFile, true);
+          deletedPaths.add(audioPath);
+        } catch (error) {
+          audioFailures += 1;
+          console.error("Voice Inbox failed to delete audio file", error);
+        }
+      }
+      for (const item of removable) {
+        const audioPath = normalizePath(item.audioPath);
+        if (item.audioDeleted || (audioPath && deletedPaths.has(audioPath))) {
+          if (!item.audioDeleted) {
+            core.markQueueItemAudioDeleted(item);
+            changed += 1;
+          }
+          try {
+            await this.writeItemToNote(item);
+          } catch (error) {
+            noteFailures += 1;
+            console.error("Voice Inbox failed to update queue note after audio deletion", error);
+          }
+        }
+      }
+    } else {
+      for (const item of removable) {
+        core.clearQueueItemTranscript(item);
+        changed += 1;
+        try {
+          await this.writeItemToNote(item);
+        } catch (error) {
+          noteFailures += 1;
+          console.error("Voice Inbox failed to update queue note after text deletion", error);
+        }
+      }
+    }
+
+    await this.saveState();
+    this.refreshViews();
+    if (scope === "audio") {
+      if (!changed) new Notice("声笺：所选录音没有可删除的音频文件。");
+      else if (removable.length === 1) new Notice("声笺：已删除录音，文本内容已保留。");
+      else new Notice(`声笺：已删除 ${changed} 条录音，文本内容已保留。`);
+    } else if (scope === "text") {
+      if (removable.length === 1) new Notice("声笺：已删除文本，录音文件已保留。");
+      else new Notice(`声笺：已删除 ${removable.length} 条录音的文本，录音文件已保留。`);
+    } else if (removable.length === 1) {
+      new Notice("声笺：已删除该录音和全部文本。");
+    } else {
+      new Notice(
+        `声笺：已删除 ${removable.length} 条录音及其全部文本。${processing.length ? `已跳过 ${processing.length} 个正在转写的任务。` : ""}`
+      );
+    }
+    if (noteFailures) {
+      new Notice(`声笺：删除已完成，但有 ${noteFailures} 篇笔记内容同步失败。`);
+    }
+    if (audioFailures) {
+      new Notice(`声笺：删除已完成，但有 ${audioFailures} 个音频文件删除失败。`);
+    }
+    return {
+      deleted: changed,
+      skipped: processing.length,
+      cancelled: false,
+      scope
+    };
+  }
+}
+
+class VoiceInboxView extends ItemView {
+  constructor(leaf, plugin) {
+    super(leaf);
+    this.plugin = plugin;
+  }
+
+  getViewType() {
+    return VIEW_TYPE;
+  }
+
+  getDisplayText() {
+    return "声笺录音台";
+  }
+
+  getIcon() {
+    return "mic";
+  }
+
+  async onOpen() {
+    this.render();
+  }
+
+  refresh() {
+    this.render();
+  }
+
+  updateRecordingStatus() {
+    if (!this.timerEl) return;
+    this.timerEl.textContent = this.plugin.formatElapsed(this.plugin.recordingElapsedMs());
+  }
+
+  render() {
+    const root = this.contentEl;
+    root.replaceChildren();
+    root.addClass("voice-inbox-view");
+
+    const header = document.createElement("header");
+    header.className = "voice-inbox-header";
+    const headerText = document.createElement("div");
+    const heading = document.createElement("div");
+    heading.className = "voice-inbox-heading";
+    heading.textContent = "声笺";
+    const subtitle = document.createElement("div");
+    subtitle.className = "voice-inbox-subtitle";
+    subtitle.textContent = "录音、边录边转写、AI 润色与会议纪要";
+    headerText.append(heading, subtitle);
+    const listButton = createButton("列表", () => this.plugin.activateListView(), {
+      icon: "list",
+      secondary: true,
+      title: "打开声笺录音列表"
+    });
+    listButton.classList.add("voice-inbox-list-open-button");
+    header.append(headerText, listButton);
+    root.appendChild(header);
+
+    const recorderCard = document.createElement("section");
+    recorderCard.className = "voice-inbox-card";
+    const recording = this.plugin.recording;
+
+    if (recording) {
+      const recorder = recording.currentPart?.mediaRecorder || recording.mediaRecorder;
+      const recorderState = recorder?.state || "inactive";
+      const statusRow = document.createElement("div");
+      statusRow.className = "voice-inbox-recording-row";
+      const dot = document.createElement("span");
+      dot.className = `voice-inbox-recording-dot ${recorderState === "paused" ? "is-paused" : ""}`;
+      const state = document.createElement("span");
+      state.textContent = recorderState === "paused" ? "已暂停" : "录音中";
+      this.timerEl = document.createElement("strong");
+      this.timerEl.className = "voice-inbox-timer";
+      this.timerEl.textContent = this.plugin.formatElapsed(this.plugin.recordingElapsedMs());
+      statusRow.append(dot, state, this.timerEl);
+      if (recording.liveEnabled) {
+        const liveBadge = document.createElement("span");
+        liveBadge.className = "voice-inbox-live-badge";
+        liveBadge.textContent = "边录边转写";
+        statusRow.appendChild(liveBadge);
+      }
+      recorderCard.appendChild(statusRow);
+      const titleLine = document.createElement("div");
+      titleLine.className = "voice-inbox-recording-title";
+      titleLine.textContent = recording.displayTitle;
+      recorderCard.appendChild(titleLine);
+      const controls = document.createElement("div");
+      controls.className = "voice-inbox-controls";
+      if (recorderState === "paused") {
+        controls.appendChild(createButton("继续", () => this.plugin.resumeRecording(), { icon: "play" }));
+      } else {
+        controls.appendChild(createButton("暂停", () => this.plugin.pauseRecording(), { icon: "pause", secondary: true }));
+      }
+      controls.appendChild(
+        createButton(
+          recording.liveEnabled ? "关闭实时转写" : "开启实时转写",
+          () => void this.plugin.setRecordingLiveTranscription(!recording.liveEnabled),
+          {
+            icon: "captions",
+            secondary: true,
+            title: recording.liveEnabled
+              ? "关闭实时转写，主录音仍会连续保存"
+              : "在不中断主录音的情况下开始实时转写"
+          }
+        )
+      );
+      controls.appendChild(createButton("停止录音", () => this.plugin.stopRecording(), { icon: "square" }));
+      if (this.plugin.settings.recordingDisplay !== "none") {
+        const hidden = Boolean(recording.displayDismissed);
+        const displayName =
+          this.plugin.settings.recordingDisplay === "fullscreen" ? "全屏浮窗" : "顶部横条";
+        controls.appendChild(
+          createButton(
+            hidden ? `显示${displayName}` : `隐藏${displayName}`,
+            () => this.plugin.toggleRecordingDisplay(),
+            {
+              icon: hidden ? "eye" : "eye-off",
+              secondary: true,
+              title: hidden ? "重新显示录音状态提示" : "隐藏录音状态提示，不中断录音"
+            }
+          )
+        );
+      }
+      recorderCard.appendChild(controls);
+      const liveHint = document.createElement("p");
+      liveHint.className = "voice-inbox-hint";
+      liveHint.textContent = recording.liveEnabled
+        ? `每 ${Math.round(recording.liveRefreshMs / 1000)} 秒追加一次实时文字；停止后保存为一条完整录音。`
+        : "实时转写已关闭，主录音仍在继续；点击“开启实时转写”可随时恢复，停止后仍会完整转写。";
+      recorderCard.appendChild(liveHint);
+    } else {
+      const label = document.createElement("label");
+      label.className = "voice-inbox-field-label";
+      label.textContent = "录音标题（可选）";
+      const input = document.createElement("input");
+      input.type = "text";
+      input.className = "voice-inbox-title-input";
+      input.placeholder = "例如：产品讨论";
+      label.appendChild(input);
+      recorderCard.appendChild(label);
+      const controls = document.createElement("div");
+      controls.className = "voice-inbox-controls";
+      controls.appendChild(
+        createButton(
+          "开始录音",
+          () => this.plugin.startRecording(input.value),
+          { icon: "mic" }
+        )
+      );
+      controls.appendChild(
+        createButton(
+          this.plugin.processing ? "正在处理队列" : "处理队列",
+          () => void this.plugin.confirmAndProcessQueue(),
+          { icon: "list-checks", secondary: true, disabled: this.plugin.processing }
+        )
+      );
+      recorderCard.appendChild(controls);
+      const hint = document.createElement("p");
+      hint.className = "voice-inbox-hint";
+      hint.textContent = this.plugin.settings.liveTranscription
+        ? `边录边转写已开启：录音期间每 ${clamp(
+            Number(this.plugin.settings.liveRefreshSeconds) || 5,
+            3,
+            30
+          )} 秒追加实时文字，停止后保存为一条完整录音。`
+        : "边录边转写未开启：录音停止后统一转写。可在设置中开启边录边转写，或随时使用 AI 润色与会议纪要。";
+      recorderCard.appendChild(hint);
+    }
+    root.appendChild(recorderCard);
+    if (recording?.liveEnabled) root.appendChild(this.renderLiveSession(recording));
+
+    const queueHeader = document.createElement("div");
+    queueHeader.className = "voice-inbox-section-heading";
+    const queueTitle = document.createElement("span");
+    queueTitle.textContent = "转写队列";
+    const queueCount = document.createElement("span");
+    queueCount.className = "voice-inbox-count";
+    queueCount.textContent = String(this.plugin.queue.length);
+    queueHeader.append(queueTitle, queueCount);
+    root.appendChild(queueHeader);
+
+    const failedCount = this.plugin.queue.filter((item) => item.status === "failed").length;
+    if (failedCount > 0) {
+      const retryAll = createButton(`重试全部失败项（${failedCount}）`, () => this.plugin.retryFailed(), {
+        icon: "rotate-ccw",
+        secondary: true
+      });
+      retryAll.classList.add("voice-inbox-wide-button");
+      root.appendChild(retryAll);
+    }
+
+    const list = document.createElement("div");
+    list.className = "voice-inbox-queue";
+    if (!this.plugin.queue.length) {
+      const empty = document.createElement("div");
+      empty.className = "voice-inbox-empty";
+      empty.textContent = "还没有转写任务。录音停止后会自动出现在这里。";
+      list.appendChild(empty);
+    } else {
+      const ordered = [...this.plugin.queue].sort((left, right) => (right.createdAt || 0) - (left.createdAt || 0));
+      for (const item of ordered) list.appendChild(this.renderQueueItem(item));
+    }
+    root.appendChild(list);
+    void this.plugin.probeMissingDurations();
+  }
+
+  renderLiveSession(recording) {
+    const card = document.createElement("section");
+    card.className = "voice-inbox-card voice-inbox-live-card";
+    const header = document.createElement("div");
+    header.className = "voice-inbox-section-heading voice-inbox-live-heading";
+    const title = document.createElement("span");
+    title.textContent = "边录边转写";
+    const state = document.createElement("span");
+    state.className = "voice-inbox-count voice-inbox-live-state";
+    state.textContent = recording.liveTapBlocked
+      ? "实时转写已暂停"
+      : recording.livePending > 0
+        ? "转写中…"
+        : "实时预览";
+    header.append(title, state);
+    card.appendChild(header);
+
+    const list = document.createElement("div");
+    list.className = "voice-inbox-live-list";
+    const row = document.createElement("article");
+    row.className = "voice-inbox-live-item";
+    const updateRowState = (target) => {
+      target.classList.toggle("is-processing", recording.livePending > 0);
+      target.classList.toggle(
+        "is-done",
+        recording.livePending === 0 && Boolean(recording.liveTranscript)
+      );
+    };
+    updateRowState(row);
+    const top = document.createElement("div");
+    top.className = "voice-inbox-live-item-top";
+    const label = document.createElement("strong");
+    label.textContent = "实时文字";
+    const interval = document.createElement("span");
+    interval.className = "voice-inbox-live-interval";
+    interval.textContent = `约 ${Math.round(recording.liveRefreshMs / 1000)} 秒追加`;
+    top.append(label, interval);
+    const text = document.createElement("p");
+    text.className = "voice-inbox-live-text is-live";
+    if (recording.liveTranscript) {
+      text.textContent = recording.liveTranscript;
+    } else if (recording.liveError) {
+      text.textContent = recording.liveError;
+    } else if (recording.livePending > 0) {
+      text.textContent = "正在识别最近的语音…";
+    } else {
+      text.textContent = "录音开始后，实时文字会每隔几秒追加显示在这里。";
+    }
+    row.append(top, text);
+    const warning = document.createElement("p");
+    warning.className = "voice-inbox-live-warning";
+    warning.textContent = recording.liveError || "";
+    warning.hidden = !recording.liveError || !recording.liveTranscript;
+    row.appendChild(warning);
+    list.appendChild(row);
+    card.appendChild(list);
+    const hint = document.createElement("p");
+    hint.className = "voice-inbox-hint voice-inbox-live-hint";
+    hint.textContent =
+      "录音保持为一条连续音频；实时文字仅用于预览，停止后会保存为一条完整录音并转写全文。";
+    card.appendChild(hint);
+    return card;
+  }
+
+  updateLiveSession() {
+    const recording = this.plugin.recording;
+    if (!recording || !recording.liveEnabled) return;
+    const card = this.contentEl.querySelector(".voice-inbox-live-card");
+    if (!card) {
+      this.render();
+      return;
+    }
+    const state = card.querySelector(".voice-inbox-live-state");
+    if (state) {
+      state.textContent = recording.liveTapBlocked
+        ? "实时转写已暂停"
+        : recording.livePending > 0
+          ? "转写中…"
+          : "实时预览";
+    }
+    const row = card.querySelector(".voice-inbox-live-item");
+    if (row) {
+      row.classList.toggle("is-processing", recording.livePending > 0);
+      row.classList.toggle(
+        "is-done",
+        recording.livePending === 0 && Boolean(recording.liveTranscript)
+      );
+    }
+    const text = card.querySelector(".voice-inbox-live-text");
+    if (text) {
+      if (recording.liveTranscript) text.textContent = recording.liveTranscript;
+      else if (recording.liveError) text.textContent = recording.liveError;
+      else if (recording.livePending > 0) text.textContent = "正在识别最近的语音…";
+      else text.textContent = "录音开始后，实时文字会每隔几秒追加显示在这里。";
+    }
+    const warning = card.querySelector(".voice-inbox-live-warning");
+    if (warning) {
+      warning.textContent = recording.liveError || "";
+      warning.hidden = !recording.liveError || !recording.liveTranscript;
+    }
+  }
+
+  appendCollapsiblePreview(card, labelText, content, modifier = "") {
+    const preview = document.createElement("div");
+    preview.className = ["voice-inbox-transcript-preview", modifier]
+      .filter(Boolean)
+      .join(" ");
+    const head = document.createElement("div");
+    head.className = "voice-inbox-preview-head";
+    const label = document.createElement("div");
+    label.className = "voice-inbox-preview-label";
+    label.textContent = labelText;
+    const toggle = document.createElement("button");
+    toggle.type = "button";
+    toggle.className = "voice-inbox-preview-toggle";
+    toggle.textContent = "展开全部";
+    toggle.setAttribute("aria-expanded", "false");
+    const text = document.createElement("div");
+    text.className = "voice-inbox-preview-text is-collapsed";
+    text.textContent = content;
+    const setExpanded = (expanded) => {
+      text.classList.toggle("is-expanded", expanded);
+      text.classList.toggle("is-collapsed", !expanded);
+      preview.classList.toggle("is-expanded", expanded);
+      toggle.textContent = expanded ? "收起" : "展开全部";
+      toggle.setAttribute("aria-expanded", String(expanded));
+    };
+    toggle.addEventListener("click", (event) => {
+      event.stopPropagation();
+      if (preview.classList.contains("is-short")) return;
+      setExpanded(!text.classList.contains("is-expanded"));
+    });
+    preview.addEventListener("click", (event) => {
+      if (event.target.closest("button, a")) return;
+      if (preview.classList.contains("is-short")) return;
+      setExpanded(!text.classList.contains("is-expanded"));
+    });
+    head.append(label, toggle);
+    preview.append(head, text);
+    card.appendChild(preview);
+    if (typeof window !== "undefined" && typeof window.requestAnimationFrame === "function") {
+      window.requestAnimationFrame(() => {
+        if (!preview.isConnected) return;
+        const style = window.getComputedStyle(text);
+        const lineHeight = parseFloat(style.lineHeight) || parseFloat(style.fontSize) * 1.5 || 20;
+        if (text.scrollHeight <= lineHeight * 2 + 2) {
+          preview.classList.add("is-short");
+          toggle.hidden = true;
+        }
+      });
+    }
+    return preview;
+  }
+
+  renderQueueItem(item) {
+    const card = document.createElement("article");
+    card.className = `voice-inbox-queue-item is-${item.status}`;
+    const top = document.createElement("div");
+    top.className = "voice-inbox-queue-top";
+    const titleWrap = document.createElement("div");
+    titleWrap.className = "voice-inbox-queue-title-wrap";
+    const title = document.createElement("div");
+    title.className = "voice-inbox-queue-title";
+    title.textContent = item.title;
+    const meta = document.createElement("div");
+    meta.className = "voice-inbox-queue-meta";
+    const metaParts = [];
+    if (item.createdAtLabel) metaParts.push(item.createdAtLabel);
+    metaParts.push(
+      Number(item.durationMs) > 0
+        ? `时长 ${core.formatDurationMs(item.durationMs)}`
+        : "时长 未知"
+    );
+    if (item.audioDeleted) metaParts.push("音频已删除");
+    if (item.textDeleted) metaParts.push("文本已删除");
+    if (item.progress?.total > 1) {
+      metaParts.push(`${item.progress.done}/${item.progress.total} 段`);
+    }
+    const aiStates = [];
+    if (item.polishStatus === "processing") aiStates.push("AI 润色中");
+    else if (item.polishedText) aiStates.push("已润色");
+    if (item.titleStatus === "processing") aiStates.push("标题生成中");
+    if (item.summaryStatus === "processing") aiStates.push("纪要生成中");
+    else if (item.summaryOwner !== false && item.meetingSummary) aiStates.push("已生成纪要");
+    if (aiStates.length) metaParts.push(aiStates.join(" · "));
+    meta.textContent = metaParts.join(" · ");
+    titleWrap.append(title, meta);
+    const badge = document.createElement("span");
+    badge.className = `voice-inbox-status is-${item.status}`;
+    badge.textContent = item.textDeleted
+      ? "文本已删除"
+      : item.audioDeleted
+        ? "音频已删除"
+        : core.statusLabel(item.status);
+    top.append(titleWrap, badge);
+    card.appendChild(top);
+
+    if (item.status === "failed" && item.error && !item.textDeleted) {
+      const error = document.createElement("div");
+      error.className = "voice-inbox-error";
+      error.textContent = item.error;
+      card.appendChild(error);
+    }
+    if (item.status === "done") {
+      const rawTranscript = core.itemTranscript(item);
+      if (rawTranscript) {
+        this.appendCollapsiblePreview(card, "转写内容", rawTranscript);
+      }
+      if (item.polishedText) {
+        this.appendCollapsiblePreview(
+          card,
+          "AI 润色",
+          item.polishedText,
+          "voice-inbox-polish-preview"
+        );
+      }
+    }
+    if (item.summaryOwner !== false && item.meetingSummary) {
+      this.appendCollapsiblePreview(
+        card,
+        "会议纪要",
+        item.meetingSummary,
+        "voice-inbox-summary-preview"
+      );
+    }
+
+    const actions = document.createElement("div");
+    actions.className = "voice-inbox-item-actions";
+    if (item.status === "failed" && !item.audioDeleted) {
+      actions.appendChild(createButton("重试", () => this.plugin.retryItem(item.id), { icon: "rotate-ccw", secondary: true }));
+    }
+    if (item.textDeleted && !item.audioDeleted) {
+      actions.appendChild(
+        createButton("重新转写", () => this.plugin.retryItem(item.id), {
+          icon: "rotate-ccw",
+          secondary: true
+        })
+      );
+    }
+    if (item.status === "done" && item.transcript) {
+      actions.appendChild(
+        createButton(
+          item.polishedText ? "重新润色" : "AI 润色",
+          () => this.plugin.polishItem(item.id),
+          {
+            icon: "sparkles",
+            secondary: true,
+            disabled: item.polishStatus === "processing"
+          }
+        )
+      );
+      actions.appendChild(
+        createButton(
+          item.titleStatus === "processing" ? "标题生成中" : "生成标题",
+          () => this.plugin.generateTitle(item.id),
+          {
+            icon: "type",
+            secondary: true,
+            disabled: item.titleStatus === "processing"
+          }
+        )
+      );
+      actions.appendChild(
+        createButton(
+          item.summaryOwner !== false && item.meetingSummary ? "重新生成纪要" : "生成会议纪要",
+          () =>
+            item.sessionId
+              ? this.plugin.summarizeSession(item.sessionId)
+              : this.plugin.summarizeItem(item.id),
+          {
+            icon: "notebook-pen",
+            secondary: true,
+            disabled: item.summaryStatus === "processing"
+          }
+        )
+      );
+    }
+    actions.appendChild(
+      createButton(
+        "打开笔记",
+        () => this.openNote(item),
+        { icon: "file-text", secondary: true }
+      )
+    );
+    if (item.status !== "processing") {
+      const remove = createButton(
+        "删除",
+        () => this.plugin.deleteQueueItem(item.id),
+        { icon: "trash-2", secondary: true, title: "选择删除录音、删除文本或全部删除" }
+      );
+      remove.classList.add("voice-inbox-danger-button");
+      actions.appendChild(remove);
+    }
+    card.appendChild(actions);
+    return card;
+  }
+
+  async openNote(item) {
+    const file = this.plugin.app.vault.getAbstractFileByPath(normalizePath(item.notePath));
+    if (file instanceof TFile) {
+      await this.plugin.app.workspace.getLeaf(true).openFile(file);
+    } else {
+      new Notice(`声笺：找不到笔记 ${item.notePath}`);
+    }
+  }
+}
+
+class VoiceInboxListView extends ItemView {
+  constructor(leaf, plugin) {
+    super(leaf);
+    this.plugin = plugin;
+    this.selectedId = null;
+    this.filterText = "";
+    this.dateFilter = "all";
+    this.customStartDate = "";
+    this.customEndDate = "";
+    this.selectedTags = new Set();
+    this.filtersOpen = false;
+    this.batchMode = false;
+    this.checkedIds = new Set();
+    this.collapsedSections = new Set();
+  }
+
+  getViewType() {
+    return LIST_VIEW_TYPE;
+  }
+
+  getDisplayText() {
+    return "声笺录音列表";
+  }
+
+  getIcon() {
+    return "list";
+  }
+
+  async onOpen() {
+    this.render();
+  }
+
+  refresh() {
+    this.render();
+  }
+
+  updateLiveSession() {
+    const recording = this.plugin.recording;
+    const card = this.contentEl.querySelector(".voice-inbox-list-live");
+    if (!recording) {
+      if (card) this.render();
+      return;
+    }
+    if (!card) {
+      this.render();
+      return;
+    }
+    const enabled = Boolean(recording.liveEnabled);
+    const state = card.querySelector(".voice-inbox-list-live-state");
+    if (state) {
+      state.textContent = enabled ? recordingLivePreviewState(recording) : "已关闭";
+      state.classList.toggle("is-processing", enabled && recording.livePending > 0);
+      state.classList.toggle(
+        "is-updating",
+        enabled && recording.livePending === 0 && Boolean(recording.liveTranscript)
+      );
+    }
+    const toggle = card.querySelector(".voice-inbox-list-live-toggle");
+    if (toggle) {
+      toggle.textContent = enabled ? "关闭实时转写" : "开启实时转写";
+      toggle.title = enabled
+        ? "关闭实时转写，主录音仍会连续保存"
+        : "在不中断主录音的情况下开始实时转写";
+    }
+    const text = card.querySelector(".voice-inbox-list-live-text");
+    if (text) {
+      const content = enabled
+        ? recordingLivePreviewText(recording)
+        : "实时转写已关闭，主录音仍在继续。点击“开启实时转写”可随时恢复。";
+      if (text.textContent !== content) {
+        text.textContent = content;
+        text.scrollTop = text.scrollHeight;
+      }
+    }
+    card.classList.toggle("is-processing", enabled && recording.livePending > 0);
+    card.title = enabled ? recording.liveError || "" : "";
+  }
+
+  buildListLivePreview(recording) {
+    const card = document.createElement("section");
+    card.className = "voice-inbox-list-live";
+    card.setAttribute("aria-label", "当前录音的实时转写");
+    const enabled = Boolean(recording.liveEnabled);
+    card.classList.toggle("is-processing", enabled && recording.livePending > 0);
+    card.title = enabled ? recording.liveError || "" : "";
+
+    const head = document.createElement("div");
+    head.className = "voice-inbox-list-live-head";
+    const label = document.createElement("span");
+    label.className = "voice-inbox-list-live-label";
+    label.textContent = enabled ? "边录边转 · 实时文字" : "实时转写";
+    const state = document.createElement("span");
+    state.className = "voice-inbox-list-live-state";
+    state.textContent = enabled ? recordingLivePreviewState(recording) : "已关闭";
+    state.classList.toggle("is-processing", enabled && recording.livePending > 0);
+    state.classList.toggle(
+      "is-updating",
+      enabled && recording.livePending === 0 && Boolean(recording.liveTranscript)
+    );
+    const controls = document.createElement("span");
+    controls.className = "voice-inbox-list-live-controls";
+    const toggle = document.createElement("button");
+    toggle.type = "button";
+    toggle.className = "voice-inbox-list-live-open voice-inbox-list-live-toggle";
+    toggle.textContent = enabled ? "关闭实时转写" : "开启实时转写";
+    toggle.title = enabled
+      ? "关闭实时转写，主录音仍会连续保存"
+      : "在不中断主录音的情况下开始实时转写";
+    toggle.addEventListener("click", () => {
+      const current = this.plugin.recording;
+      if (!current) return;
+      void this.plugin.setRecordingLiveTranscription(!current.liveEnabled);
+    });
+    const open = document.createElement("button");
+    open.type = "button";
+    open.className = "voice-inbox-list-live-open";
+    open.textContent = "查看全部";
+    open.title = "打开录音台查看完整实时文字";
+    open.addEventListener("click", () => void this.plugin.activateView());
+    controls.append(toggle, open);
+    head.append(label, state, controls);
+
+    const text = document.createElement("div");
+    text.className = "voice-inbox-list-live-text";
+    text.textContent = enabled
+      ? recordingLivePreviewText(recording)
+      : "实时转写已关闭，主录音仍在继续。点击“开启实时转写”可随时恢复。";
+    text.tabIndex = 0;
+    text.scrollTop = text.scrollHeight;
+    card.append(head, text);
+    if (typeof window !== "undefined" && typeof window.requestAnimationFrame === "function") {
+      window.requestAnimationFrame(() => {
+        if (text.isConnected) text.scrollTop = text.scrollHeight;
+      });
+    }
+    return card;
+  }
+
+  matchesFilter(item, keyword) {
+    if (!keyword) return true;
+    const haystack = [
+      item.title,
+      item.liveTitle,
+      item.transcript,
+      item.polishedText,
+      item.meetingSummary,
+      item.createdAtLabel,
+      ...(Array.isArray(item.tags) ? item.tags : [])
+    ]
+      .filter(Boolean)
+      .join("\n")
+      .toLowerCase();
+    return haystack.includes(keyword);
+  }
+
+  selectItem(id) {
+    this.selectedId = id;
+    this.render();
+  }
+
+  collectAvailableTags(items) {
+    const tags = new Map();
+    for (const item of items) {
+      for (const tag of core.normalizeRecordingTags(item.tags)) {
+        const key = tag.toLowerCase();
+        if (!tags.has(key)) tags.set(key, tag);
+      }
+    }
+    for (const tag of this.selectedTags) {
+      const key = String(tag || "").toLowerCase();
+      if (key && !tags.has(key)) tags.set(key, tag);
+    }
+    return [...tags.values()].sort((left, right) =>
+      left.localeCompare(right, "zh-Hans-CN")
+    );
+  }
+
+  toggleTagFilter(tag) {
+    const key = String(tag || "").toLowerCase();
+    const existing = [...this.selectedTags].find(
+      (candidate) => candidate.toLowerCase() === key
+    );
+    if (existing) this.selectedTags.delete(existing);
+    else if (key) this.selectedTags.add(tag);
+    this.checkedIds.clear();
+    this.render();
+  }
+
+  renderListFilters(listPane, availableTags) {
+    const filters = document.createElement("div");
+    filters.className = "voice-inbox-list-filters";
+
+    const dateRow = document.createElement("div");
+    dateRow.className = "voice-inbox-filter-row";
+    const dateLabel = document.createElement("span");
+    dateLabel.className = "voice-inbox-filter-label";
+    dateLabel.textContent = "时间";
+    const dateSelect = document.createElement("select");
+    dateSelect.className = "voice-inbox-filter-select";
+    dateSelect.setAttribute("aria-label", "按录音时间筛选");
+    for (const [value, label] of [
+      ["all", "全部时间"],
+      ["today", "今天"],
+      ["week", "本周"],
+      ["month", "本月"],
+      ["custom", "自定义时间段"]
+    ]) {
+      const option = document.createElement("option");
+      option.value = value;
+      option.textContent = label;
+      dateSelect.appendChild(option);
+    }
+    dateSelect.value = this.dateFilter;
+    dateSelect.addEventListener("change", () => {
+      this.dateFilter = dateSelect.value;
+      this.checkedIds.clear();
+      this.render();
+    });
+    dateRow.append(dateLabel, dateSelect);
+    const hasActiveFilter =
+      this.dateFilter !== "all" ||
+      Boolean(this.filterText.trim()) ||
+      this.selectedTags.size > 0 ||
+      Boolean(this.customStartDate || this.customEndDate);
+    const clear = document.createElement("button");
+    clear.type = "button";
+    clear.className = "voice-inbox-filter-clear";
+    clear.textContent = "清空筛选";
+    clear.hidden = !hasActiveFilter;
+    clear.addEventListener("click", () => {
+      this.dateFilter = "all";
+      this.customStartDate = "";
+      this.customEndDate = "";
+      this.filterText = "";
+      this.selectedTags.clear();
+      this.checkedIds.clear();
+      this.render();
+    });
+    dateRow.appendChild(clear);
+    filters.appendChild(dateRow);
+
+    if (this.dateFilter === "custom") {
+      const customRow = document.createElement("div");
+      customRow.className = "voice-inbox-filter-row voice-inbox-filter-custom";
+      const startInput = document.createElement("input");
+      startInput.type = "date";
+      startInput.className = "voice-inbox-filter-date";
+      startInput.setAttribute("aria-label", "开始日期");
+      startInput.value = this.customStartDate;
+      startInput.addEventListener("change", () => {
+        this.customStartDate = startInput.value;
+        this.checkedIds.clear();
+        this.render();
+      });
+      const separator = document.createElement("span");
+      separator.className = "voice-inbox-filter-separator";
+      separator.textContent = "至";
+      const endInput = document.createElement("input");
+      endInput.type = "date";
+      endInput.className = "voice-inbox-filter-date";
+      endInput.setAttribute("aria-label", "结束日期");
+      endInput.value = this.customEndDate;
+      endInput.addEventListener("change", () => {
+        this.customEndDate = endInput.value;
+        this.checkedIds.clear();
+        this.render();
+      });
+      customRow.append(startInput, separator, endInput);
+      filters.appendChild(customRow);
+    }
+
+    const tagHead = document.createElement("div");
+    tagHead.className = "voice-inbox-filter-tag-head";
+    const tagLabel = document.createElement("span");
+    tagLabel.className = "voice-inbox-filter-label";
+    tagLabel.textContent = "标签";
+    const tagHint = document.createElement("span");
+    tagHint.className = "voice-inbox-filter-hint";
+    tagHint.textContent = this.selectedTags.size
+      ? `已选 ${this.selectedTags.size} 个（需全部包含）`
+      : "可多选";
+    tagHead.append(tagLabel, tagHint);
+    filters.appendChild(tagHead);
+
+    const tagChips = document.createElement("div");
+    tagChips.className = "voice-inbox-filter-tags";
+    if (!availableTags.length) {
+      const emptyTags = document.createElement("span");
+      emptyTags.className = "voice-inbox-filter-empty";
+      emptyTags.textContent = "给录音添加标签后可在这里筛选。";
+      tagChips.appendChild(emptyTags);
+    } else {
+      for (const tag of availableTags) {
+        const active = [...this.selectedTags].some(
+          (candidate) => candidate.toLowerCase() === tag.toLowerCase()
+        );
+        const chip = document.createElement("button");
+        chip.type = "button";
+        chip.className = `voice-inbox-filter-tag${active ? " is-active" : ""}`;
+        chip.textContent = tag;
+        chip.title = active ? `取消筛选“${tag}”` : `筛选包含“${tag}”的录音`;
+        chip.setAttribute("aria-pressed", String(active));
+        chip.addEventListener("click", () => this.toggleTagFilter(tag));
+        tagChips.appendChild(chip);
+      }
+    }
+    filters.appendChild(tagChips);
+    listPane.appendChild(filters);
+  }
+
+  renderBatchBar(filtered) {
+    const bar = document.createElement("div");
+    bar.className = "voice-inbox-batch-bar";
+    const selectable = filtered.filter((item) => item.status !== "processing");
+    const allSelected =
+      selectable.length > 0 && selectable.every((item) => this.checkedIds.has(item.id));
+    const selectAllLabel = document.createElement("label");
+    selectAllLabel.className = "voice-inbox-batch-select-all";
+    const selectAll = document.createElement("input");
+    selectAll.type = "checkbox";
+    selectAll.checked = allSelected;
+    selectAll.disabled = !selectable.length;
+    selectAll.addEventListener("change", () => {
+      for (const item of selectable) {
+        if (selectAll.checked) this.checkedIds.add(item.id);
+        else this.checkedIds.delete(item.id);
+      }
+      this.render();
+    });
+    const selectAllText = document.createElement("span");
+    selectAllText.textContent = allSelected ? "取消全选当前结果" : "全选当前结果";
+    selectAllLabel.append(selectAll, selectAllText);
+    const selectedCount = document.createElement("span");
+    selectedCount.className = "voice-inbox-batch-count";
+    selectedCount.textContent = `已选 ${this.checkedIds.size}`;
+    const remove = createButton(
+      `删除所选${this.checkedIds.size ? `（${this.checkedIds.size}）` : ""}`,
+      () => void this.deleteCheckedItems(),
+      {
+        icon: "trash-2",
+        secondary: true,
+        disabled: this.checkedIds.size === 0,
+        title: "选择删除录音、删除文本或全部删除"
+      }
+    );
+    remove.classList.add("voice-inbox-danger-button");
+    bar.append(selectAllLabel, selectedCount, remove);
+    return bar;
+  }
+
+  async deleteCheckedItems() {
+    const ids = [...this.checkedIds];
+    if (!ids.length) return;
+    const result = await this.plugin.deleteQueueItems(ids);
+    if (result?.cancelled) return;
+    this.checkedIds.clear();
+    if (!this.plugin.queue.length) this.batchMode = false;
+    this.render();
+  }
+
+  renderTagEditor(item) {
+    const tags = core.normalizeRecordingTags(item.tags);
+    const editor = document.createElement("div");
+    editor.className = "voice-inbox-tag-editor";
+    const title = document.createElement("span");
+    title.className = "voice-inbox-tag-editor-label";
+    title.textContent = "标签";
+    const chips = document.createElement("div");
+    chips.className = "voice-inbox-tag-chips";
+    const commit = (nextTags) => {
+      void this.plugin.updateRecordingTags(item.id, nextTags);
+    };
+    if (!tags.length) {
+      const empty = document.createElement("span");
+      empty.className = "voice-inbox-tag-editor-empty";
+      empty.textContent = "暂无标签，可添加项目名称或会议类型。";
+      chips.appendChild(empty);
+    } else {
+      for (const tag of tags) {
+        const chip = document.createElement("span");
+        chip.className = "voice-inbox-tag-chip";
+        const text = document.createElement("span");
+        text.textContent = tag;
+        const remove = document.createElement("button");
+        remove.type = "button";
+        remove.className = "voice-inbox-tag-remove";
+        remove.textContent = "×";
+        remove.title = `移除标签“${tag}”`;
+        remove.setAttribute("aria-label", `移除标签${tag}`);
+        remove.addEventListener("click", () => {
+          commit(tags.filter((candidate) => candidate !== tag));
+        });
+        chip.append(text, remove);
+        chips.appendChild(chip);
+      }
+    }
+    const form = document.createElement("form");
+    form.className = "voice-inbox-tag-add-form";
+    const suggestions = new Map();
+    for (const raw of [
+      ...core.RECORDING_TAG_SUGGESTIONS,
+      ...this.plugin.queue.flatMap((candidate) => core.normalizeRecordingTags(candidate.tags))
+    ]) {
+      for (const tag of core.normalizeRecordingTags([raw])) {
+        if (!suggestions.has(tag.toLowerCase())) suggestions.set(tag.toLowerCase(), tag);
+      }
+    }
+    const listId = `voice-inbox-tag-suggestions-${String(item.id).replace(/[^a-z0-9_-]/gi, "-")}`;
+    const input = document.createElement("input");
+    input.type = "text";
+    input.className = "voice-inbox-tag-input";
+    input.placeholder = "输入项目名称或会议类型，例如：项目A、周会";
+    input.maxLength = 60;
+    input.setAttribute("list", listId);
+    input.setAttribute("aria-label", "添加录音标签");
+    const datalist = document.createElement("datalist");
+    datalist.id = listId;
+    for (const tag of suggestions.values()) {
+      const option = document.createElement("option");
+      option.value = tag;
+      datalist.appendChild(option);
+    }
+    const addButton = document.createElement("button");
+    addButton.type = "submit";
+    addButton.className = "voice-inbox-tag-add-button";
+    addButton.textContent = "添加";
+    form.append(input, addButton, datalist);
+    form.addEventListener("submit", (event) => {
+      event.preventDefault();
+      const added = core.normalizeRecordingTags(input.value);
+      if (!added.length) return;
+      const next = core.normalizeRecordingTags([...tags, ...added]);
+      input.value = "";
+      if (next.length !== tags.length) commit(next);
+    });
+    editor.append(title, chips, form);
+
+    const quick = document.createElement("div");
+    quick.className = "voice-inbox-tag-presets";
+    for (const preset of core.RECORDING_TAG_SUGGESTIONS) {
+      if (tags.some((tag) => tag.toLowerCase() === preset.toLowerCase())) continue;
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "voice-inbox-tag-preset";
+      button.textContent = `+ ${preset}`;
+      button.addEventListener("click", () => commit([...tags, preset]));
+      quick.appendChild(button);
+    }
+    if (quick.childElementCount) editor.appendChild(quick);
+    return editor;
+  }
+
+  render() {
+    const root = this.contentEl;
+    root.replaceChildren();
+    root.addClass("voice-inbox-list-view");
+
+    const shell = document.createElement("div");
+    shell.className = "voice-inbox-list-shell";
+
+    const allItems = [...this.plugin.queue].sort(
+      (left, right) => (right.createdAt || 0) - (left.createdAt || 0)
+    );
+    const keyword = this.filterText.trim().toLowerCase();
+    const listMode = this.plugin.settings.recentListMode === "notes" ? "notes" : "clips";
+    const grouped =
+      listMode === "notes"
+        ? allItems.filter((item, index) => {
+            const noteKey = normalizePath(item.notePath || item.id);
+            return allItems.findIndex((candidate) => normalizePath(candidate.notePath || candidate.id) === noteKey) === index;
+          })
+        : allItems;
+    const dateRange = core.dateRangeForPreset(
+      this.dateFilter,
+      new Date(),
+      this.customStartDate,
+      this.customEndDate
+    );
+    const tagFilter = [...this.selectedTags];
+    const filtered = grouped.filter(
+      (item) =>
+        this.matchesFilter(item, keyword) &&
+        core.isTimestampInDateRange(item.createdAt, dateRange) &&
+        core.matchesRecordingTags(item.tags, tagFilter)
+    );
+    const filteredIds = new Set(filtered.map((item) => item.id));
+    this.checkedIds = new Set([...this.checkedIds].filter((id) => filteredIds.has(id)));
+    const availableTags = this.collectAvailableTags(grouped);
+    if (!this.selectedId || !allItems.some((item) => item.id === this.selectedId)) {
+      this.selectedId = filtered[0]?.id || grouped[0]?.id || allItems[0]?.id || null;
+    } else if (filtered.length && !filtered.some((item) => item.id === this.selectedId)) {
+      this.selectedId = filtered[0].id;
+    }
+    const selected = filtered.find((item) => item.id === this.selectedId) || null;
+
+    const listPane = document.createElement("aside");
+    listPane.className = "voice-inbox-list-pane";
+    const paneHead = document.createElement("div");
+    paneHead.className = "voice-inbox-list-pane-head";
+    const headingWrap = document.createElement("div");
+    headingWrap.className = "voice-inbox-list-heading-wrap";
+    const heading = document.createElement("h2");
+    heading.className = "voice-inbox-list-heading";
+    heading.textContent = "录音列表";
+    const count = document.createElement("span");
+    count.className = "voice-inbox-count";
+    count.textContent =
+      filtered.length === grouped.length
+        ? String(grouped.length)
+        : `${filtered.length}/${grouped.length}`;
+    headingWrap.append(heading, count);
+    const paneActions = document.createElement("div");
+    paneActions.className = "voice-inbox-list-pane-actions";
+    const appliedFilterCount = (dateRange ? 1 : 0) + this.selectedTags.size;
+    const filterButton = document.createElement("button");
+    filterButton.type = "button";
+    filterButton.className = `clickable-icon voice-inbox-list-icon-button${
+      this.filtersOpen || appliedFilterCount > 0 ? " is-active" : ""
+    }`;
+    filterButton.title = this.filtersOpen
+      ? "隐藏时间和标签筛选"
+      : appliedFilterCount > 0
+        ? `显示筛选（已启用 ${appliedFilterCount} 项）`
+        : "显示时间和标签筛选";
+    filterButton.setAttribute("aria-label", filterButton.title);
+    filterButton.setAttribute("aria-expanded", String(this.filtersOpen));
+    setIcon(filterButton, "filter");
+    filterButton.addEventListener("click", () => {
+      this.filtersOpen = !this.filtersOpen;
+      this.render();
+    });
+    const batchButton = document.createElement("button");
+    batchButton.type = "button";
+    batchButton.className = `clickable-icon voice-inbox-list-icon-button${this.batchMode ? " is-active" : ""}`;
+    batchButton.title = this.batchMode ? "退出批量选择" : "批量选择";
+    batchButton.setAttribute("aria-label", this.batchMode ? "退出批量选择" : "批量选择");
+    batchButton.setAttribute("aria-pressed", String(this.batchMode));
+    setIcon(batchButton, this.batchMode ? "x" : "list-checks");
+    batchButton.addEventListener("click", () => {
+      this.batchMode = !this.batchMode;
+      if (!this.batchMode) this.checkedIds.clear();
+      this.render();
+    });
+    const recorderButton = document.createElement("button");
+    recorderButton.type = "button";
+    recorderButton.className = "clickable-icon voice-inbox-list-icon-button";
+    recorderButton.title = "打开声笺录音台";
+    recorderButton.setAttribute("aria-label", "打开声笺录音台");
+    setIcon(recorderButton, "mic");
+    recorderButton.addEventListener("click", () => void this.plugin.activateView());
+    paneActions.append(filterButton, batchButton, recorderButton);
+    paneHead.append(headingWrap, paneActions);
+    listPane.appendChild(paneHead);
+
+    const searchInput = document.createElement("input");
+    searchInput.type = "search";
+    searchInput.className = "voice-inbox-list-search";
+    searchInput.placeholder = "搜索标题或内容…";
+    searchInput.value = this.filterText;
+    searchInput.addEventListener("input", () => {
+      this.filterText = searchInput.value;
+      this.render();
+      const nextInput = this.contentEl.querySelector(".voice-inbox-list-search");
+      if (nextInput) {
+        nextInput.focus();
+        const length = nextInput.value.length;
+        nextInput.setSelectionRange(length, length);
+      }
+    });
+    listPane.appendChild(searchInput);
+    const recordingActive = Boolean(this.plugin.recording);
+    const recordBar = document.createElement("div");
+    recordBar.className = "voice-inbox-list-record-bar";
+    const recordButton = createButton(
+      recordingActive ? "正在录音 · 返回录音台" : "开始录音",
+      async () => {
+        if (this.plugin.recording) {
+          void this.plugin.activateView();
+          return;
+        }
+        await this.plugin.startRecording();
+        if (this.plugin.recording) void this.plugin.activateView();
+      },
+      {
+        icon: "mic",
+        title: recordingActive
+          ? "打开录音台查看当前录音和实时文字"
+          : "立即开始一条新录音"
+      }
+    );
+    recordButton.classList.add("voice-inbox-list-record-button");
+    if (recordingActive) recordButton.classList.add("is-recording");
+    recordBar.appendChild(recordButton);
+    listPane.appendChild(recordBar);
+    if (recordingActive) {
+      listPane.appendChild(this.buildListLivePreview(this.plugin.recording));
+    }
+    if (this.filtersOpen) this.renderListFilters(listPane, availableTags);
+    if (this.batchMode) listPane.appendChild(this.renderBatchBar(filtered));
+
+    const itemsBox = document.createElement("div");
+    itemsBox.className = "voice-inbox-list-items";
+    if (!filtered.length) {
+      const empty = document.createElement("p");
+      empty.className = "voice-inbox-list-empty";
+      empty.textContent = grouped.length
+        ? "没有符合当前筛选条件的录音。"
+        : "还没有录音。点击右上角麦克风打开录音台开始录音。";
+      itemsBox.appendChild(empty);
+    } else {
+      for (const item of filtered) {
+        const row = document.createElement("button");
+        row.type = "button";
+        const checked = this.batchMode && this.checkedIds.has(item.id);
+        row.className = [
+          "voice-inbox-list-item",
+          item.id === this.selectedId ? "is-selected" : "",
+          this.batchMode ? "is-batch-mode" : "",
+          checked ? "is-batch-selected" : ""
+        ]
+          .filter(Boolean)
+          .join(" ");
+        if (this.batchMode) row.setAttribute("aria-pressed", String(checked));
+        const rowTop = document.createElement("div");
+        rowTop.className = "voice-inbox-list-item-top";
+        if (this.batchMode) {
+          const check = document.createElement("span");
+          check.className = "voice-inbox-batch-check";
+          setIcon(check, checked ? "check-square" : "square");
+          check.setAttribute("aria-hidden", "true");
+          rowTop.appendChild(check);
+        }
+        const rowTitle = document.createElement("div");
+        rowTitle.className = "voice-inbox-list-item-title";
+        const audioFileName = basenameOf(item.audioPath);
+        const listTitle =
+          this.plugin.settings.recentClipTitleMode === "filename"
+            ? audioFileName
+            : item.title || audioFileName;
+        rowTitle.textContent = listTitle;
+        rowTitle.title = listTitle;
+        const rowDuration = document.createElement("div");
+        rowDuration.className = "voice-inbox-list-item-duration";
+        rowDuration.textContent =
+          Number(item.durationMs) > 0 ? core.formatDurationMs(item.durationMs) : "--:--";
+        rowTop.append(rowTitle, rowDuration);
+        const rowBottom = document.createElement("div");
+        rowBottom.className = "voice-inbox-list-item-bottom";
+        const rowDate = document.createElement("span");
+        rowDate.className = "voice-inbox-list-item-date";
+        rowDate.textContent = item.createdAtLabel || "";
+        rowBottom.appendChild(rowDate);
+        if (item.status !== "done" || item.textDeleted || item.audioDeleted) {
+          const badge = document.createElement("span");
+          badge.className = `voice-inbox-status is-${item.status}`;
+          badge.textContent =
+            item.textDeleted && item.audioDeleted
+              ? "录音和文本已删除"
+              : item.textDeleted
+                ? "文本已删除"
+                : item.audioDeleted
+                  ? "音频已删除"
+                  : core.statusLabel(item.status);
+          rowBottom.appendChild(badge);
+        }
+        row.append(rowTop, rowBottom);
+        const itemTags = core.normalizeRecordingTags(item.tags);
+        if (itemTags.length) {
+          const tagsRow = document.createElement("div");
+          tagsRow.className = "voice-inbox-list-item-tags";
+          for (const tag of itemTags.slice(0, 4)) {
+            const tagBadge = document.createElement("span");
+            tagBadge.className = "voice-inbox-list-item-tag";
+            tagBadge.textContent = tag;
+            tagsRow.appendChild(tagBadge);
+          }
+          if (itemTags.length > 4) {
+            const more = document.createElement("span");
+            more.className = "voice-inbox-list-item-tag is-more";
+            more.textContent = `+${itemTags.length - 4}`;
+            tagsRow.appendChild(more);
+          }
+          row.appendChild(tagsRow);
+        }
+        row.addEventListener("click", () => {
+          if (!this.batchMode) {
+            this.selectItem(item.id);
+            return;
+          }
+          if (item.status === "processing") {
+            new Notice("声笺：正在转写的任务不能选中删除，请等待完成。");
+            return;
+          }
+          if (this.checkedIds.has(item.id)) this.checkedIds.delete(item.id);
+          else this.checkedIds.add(item.id);
+          this.render();
+        });
+        itemsBox.appendChild(row);
+      }
+    }
+    listPane.appendChild(itemsBox);
+    shell.appendChild(listPane);
+
+    const detail = document.createElement("main");
+    detail.className = "voice-inbox-list-detail";
+    if (!selected) {
+      const empty = document.createElement("div");
+      empty.className = "voice-inbox-list-detail-empty";
+      const titleEl = document.createElement("div");
+      titleEl.className = "voice-inbox-list-detail-empty-title";
+      titleEl.textContent = "还没有可查看的录音";
+      const hint = document.createElement("p");
+      hint.textContent =
+        "从声笺录音台开始录音，或在命令面板执行“将当前音频文件加入转写队列”，录音会出现在这里。";
+      const openRecorder = createButton("打开声笺录音台", () => this.plugin.activateView(), {
+        icon: "mic"
+      });
+      empty.append(titleEl, hint, openRecorder);
+      detail.appendChild(empty);
+    } else {
+      detail.appendChild(this.renderDetail(selected));
+    }
+    shell.appendChild(detail);
+
+    root.appendChild(shell);
+    void this.plugin.probeMissingDurations();
+  }
+
+  buildDetailSection(label, content, options = {}) {
+    if (!this.collapsedSections) this.collapsedSections = new Set();
+    const sectionKey = String(options.key || label);
+    const isCollapsed = this.collapsedSections.has(sectionKey);
+    const section = document.createElement("section");
+    section.className = ["voice-inbox-detail-section", options.modifier || ""]
+      .filter(Boolean)
+      .join(" ");
+    if (isCollapsed) section.classList.add("is-collapsed");
+    const head = document.createElement("button");
+    head.type = "button";
+    head.className = "voice-inbox-detail-section-head";
+    head.setAttribute("aria-expanded", String(!isCollapsed));
+    head.title = isCollapsed ? `展开${label}` : `收起${label}`;
+    const icon = document.createElement("span");
+    icon.className = "voice-inbox-detail-section-icon";
+    setIcon(icon, options.iconName || "file-text");
+    const title = document.createElement("span");
+    title.className = "voice-inbox-detail-section-title";
+    title.textContent = label;
+    const chevron = document.createElement("span");
+    chevron.className = "voice-inbox-detail-section-chevron";
+    setIcon(chevron, isCollapsed ? "chevron-right" : "chevron-down");
+    head.append(icon, title, chevron);
+    const body = document.createElement("div");
+    body.className = "voice-inbox-detail-section-body";
+    const text = String(content || "").trim();
+    if (typeof options.renderBody === "function") {
+      body.classList.add("has-structured-content");
+      if (text) {
+        const preview = document.createElement("div");
+        preview.className = "voice-inbox-detail-section-preview";
+        preview.textContent = text;
+        body.appendChild(preview);
+      }
+      options.renderBody(body, text);
+      if (!text) body.classList.add("is-empty");
+    } else if (text) {
+      body.textContent = text;
+    } else {
+      body.textContent = options.emptyText || "暂无内容";
+      body.classList.add("is-empty");
+    }
+    head.addEventListener("click", () => {
+      const collapsed = !this.collapsedSections.has(sectionKey);
+      if (collapsed) this.collapsedSections.add(sectionKey);
+      else this.collapsedSections.delete(sectionKey);
+      section.classList.toggle("is-collapsed", collapsed);
+      head.setAttribute("aria-expanded", String(!collapsed));
+      head.title = collapsed ? `展开${label}` : `收起${label}`;
+      setIcon(chevron, collapsed ? "chevron-right" : "chevron-down");
+    });
+    section.append(head, body);
+    return section;
+  }
+
+  promptRenameSpeaker(item, currentLabel, occurrenceIndex = null) {
+    if (typeof document === "undefined" || !document.body) return;
+    const individual = occurrenceIndex !== null && occurrenceIndex !== undefined;
+    document.querySelector(".voice-inbox-speaker-dialog-overlay")?.remove();
+
+    const overlay = document.createElement("div");
+    overlay.className = "voice-inbox-speaker-dialog-overlay";
+    const dialog = document.createElement("form");
+    dialog.className = "voice-inbox-speaker-dialog";
+    dialog.setAttribute("role", "dialog");
+    dialog.setAttribute("aria-modal", "true");
+    dialog.setAttribute("aria-label", individual ? "单独修改说话人" : "批量修改说话人");
+
+    const title = document.createElement("h3");
+    title.textContent = individual ? "单独修改说话人" : "批量修改说话人";
+    const description = document.createElement("p");
+    description.textContent = individual
+      ? `只修改当前段落中的“${currentLabel}”，其他同名标签保持不变。`
+      : `所有“${currentLabel}”都会统一替换为新名称。`;
+    const input = document.createElement("input");
+    input.type = "text";
+    input.className = "voice-inbox-speaker-dialog-input";
+    input.maxLength = 30;
+    input.placeholder = "输入新名称，例如：张三";
+    input.setAttribute("aria-label", "新的说话人名称");
+    const error = document.createElement("div");
+    error.className = "voice-inbox-speaker-dialog-error";
+    error.hidden = true;
+    const actions = document.createElement("div");
+    actions.className = "voice-inbox-speaker-dialog-actions";
+    const cancel = document.createElement("button");
+    cancel.type = "button";
+    cancel.className = "voice-inbox-speaker-dialog-cancel";
+    cancel.textContent = "取消";
+    const confirm = document.createElement("button");
+    confirm.type = "submit";
+    confirm.className = "voice-inbox-speaker-dialog-confirm";
+    confirm.textContent = "确定";
+    actions.append(cancel, confirm);
+    dialog.append(title, description, input, error, actions);
+
+    const close = () => overlay.remove();
+    cancel.addEventListener("click", close);
+    overlay.addEventListener("click", (event) => {
+      if (event.target === overlay) close();
+    });
+    dialog.addEventListener("keydown", (event) => {
+      if (event.key !== "Escape") return;
+      event.preventDefault();
+      close();
+    });
+    input.addEventListener("input", () => {
+      error.hidden = true;
+    });
+    dialog.addEventListener("submit", (event) => {
+      event.preventDefault();
+      const toLabel = core.normalizeSpeakerName(input.value);
+      if (!toLabel) {
+        error.textContent = "请输入有效的说话人名称。";
+        error.hidden = false;
+        input.focus();
+        return;
+      }
+      close();
+      void this.plugin.renamePolishedSpeaker(item.id, {
+        fromLabel: currentLabel,
+        toLabel,
+        occurrenceIndex: individual ? occurrenceIndex : undefined
+      });
+    });
+    overlay.appendChild(dialog);
+    document.body.appendChild(overlay);
+    input.focus();
+  }
+
+  promptEditRecordingTitle(item) {
+    if (typeof document === "undefined" || !document.body) return;
+    document.querySelector(".voice-inbox-speaker-dialog-overlay")?.remove();
+    const currentTitle = item.sessionId
+      ? item.liveTitle ||
+        String(item.title || "").replace(/\s*·\s*第\s*\d+\s*段$/, "") ||
+        item.title ||
+        ""
+      : item.title || "";
+
+    const overlay = document.createElement("div");
+    overlay.className = "voice-inbox-speaker-dialog-overlay";
+    const dialog = document.createElement("form");
+    dialog.className = "voice-inbox-speaker-dialog voice-inbox-title-dialog";
+    dialog.setAttribute("role", "dialog");
+    dialog.setAttribute("aria-modal", "true");
+    dialog.setAttribute("aria-label", "修改录音标题");
+
+    const title = document.createElement("h3");
+    title.textContent = "修改录音标题";
+    const description = document.createElement("p");
+    description.textContent =
+      "修改后会同步更新录音列表、右侧转写队列和笔记标题，不会改动笔记文件名。";
+    const input = document.createElement("input");
+    input.type = "text";
+    input.className = "voice-inbox-speaker-dialog-input";
+    input.maxLength = 80;
+    input.value = currentTitle;
+    input.placeholder = "输入新的录音标题";
+    input.setAttribute("aria-label", "新的录音标题");
+    const error = document.createElement("div");
+    error.className = "voice-inbox-speaker-dialog-error";
+    error.hidden = true;
+    const actions = document.createElement("div");
+    actions.className = "voice-inbox-speaker-dialog-actions";
+    const cancel = document.createElement("button");
+    cancel.type = "button";
+    cancel.className = "voice-inbox-speaker-dialog-cancel";
+    cancel.textContent = "取消";
+    const confirm = document.createElement("button");
+    confirm.type = "submit";
+    confirm.className = "voice-inbox-speaker-dialog-confirm";
+    confirm.textContent = "保存";
+    actions.append(cancel, confirm);
+    dialog.append(title, description, input, error, actions);
+
+    const close = () => overlay.remove();
+    cancel.addEventListener("click", close);
+    overlay.addEventListener("click", (event) => {
+      if (event.target === overlay) close();
+    });
+    dialog.addEventListener("keydown", (event) => {
+      if (event.key !== "Escape") return;
+      event.preventDefault();
+      close();
+    });
+    input.addEventListener("input", () => {
+      error.hidden = true;
+    });
+    dialog.addEventListener("submit", (event) => {
+      event.preventDefault();
+      const raw = input.value.replace(/[\r\n]+/g, " ").replace(/\s+/g, " ").trim();
+      if (!core.sanitizeFileName(raw, "")) {
+        error.textContent = "请输入有效的录音标题。";
+        error.hidden = false;
+        input.focus();
+        return;
+      }
+      close();
+      void this.plugin.renameRecordingTitle(item.id, raw);
+    });
+    overlay.appendChild(dialog);
+    document.body.appendChild(overlay);
+    input.focus();
+    input.select();
+  }
+
+  renderPolishedSpeakerBody(body, item) {
+    const text = String(item.polishedText || "");
+    const knownLabels = Array.isArray(item.customSpeakerNames) ? item.customSpeakerNames : [];
+    const speakerNames = core.polishedSpeakerNames(text, knownLabels);
+    const editor = document.createElement("div");
+    editor.className = "voice-inbox-speaker-editor";
+    if (!speakerNames.length) {
+      editor.textContent = text;
+      body.appendChild(editor);
+      return;
+    }
+
+    const toolbar = document.createElement("div");
+    toolbar.className = "voice-inbox-speaker-toolbar";
+    const hint = document.createElement("div");
+    hint.className = "voice-inbox-speaker-hint";
+    hint.textContent = "点击姓名批量改名；点击正文中的标签可单独修改这一处。";
+    const chips = document.createElement("div");
+    chips.className = "voice-inbox-speaker-chips";
+    for (const { label, count } of speakerNames) {
+      const chip = document.createElement("button");
+      chip.type = "button";
+      chip.className = "voice-inbox-speaker-chip";
+      chip.dataset.speaker = label;
+      chip.title = `将全部“${label}”统一修改为新名称`;
+      chip.setAttribute("aria-label", `批量修改所有${label}`);
+      const name = document.createElement("span");
+      name.textContent = label;
+      const amount = document.createElement("span");
+      amount.className = "voice-inbox-speaker-chip-count";
+      amount.textContent = `×${count}`;
+      chip.append(name, amount);
+      chip.addEventListener("click", () => this.promptRenameSpeaker(item, label));
+      chips.appendChild(chip);
+    }
+    toolbar.append(hint, chips);
+
+    const content = document.createElement("div");
+    content.className = "voice-inbox-polished-lines";
+    for (const line of core.polishedSpeakerLines(text, knownLabels)) {
+      const row = document.createElement("div");
+      row.className = "voice-inbox-polished-line";
+      if (line.kind !== "speaker") {
+        row.classList.add("is-text");
+        if (!line.text) row.classList.add("is-blank");
+        row.textContent = line.text;
+        content.appendChild(row);
+        continue;
+      }
+      row.classList.add("is-speaker");
+      if (line.indent) {
+        const indent = document.createElement("span");
+        indent.className = "voice-inbox-polished-indent";
+        indent.textContent = line.indent;
+        row.appendChild(indent);
+      }
+      const label = document.createElement("button");
+      label.type = "button";
+      label.className = "voice-inbox-speaker-inline";
+      label.dataset.speakerOccurrence = String(line.occurrence);
+      label.textContent = line.label;
+      label.title = `仅修改这一处“${line.label}”`;
+      label.setAttribute("aria-label", `单独修改这一处${line.label}`);
+      label.addEventListener("click", () =>
+        this.promptRenameSpeaker(item, line.label, line.occurrence)
+      );
+      const separator = document.createElement("span");
+      separator.className = "voice-inbox-speaker-separator";
+      separator.textContent = line.separator;
+      const lineContent = document.createElement("span");
+      lineContent.className = "voice-inbox-polished-line-content";
+      lineContent.textContent = line.content;
+      row.append(label, separator, lineContent);
+      content.appendChild(row);
+    }
+    editor.append(toolbar, content);
+    body.appendChild(editor);
+  }
+
+  formatPlaybackTime(seconds) {
+    const total = Math.max(0, Math.floor(Number(seconds) || 0));
+    const hours = Math.floor(total / 3600);
+    const minutes = Math.floor((total % 3600) / 60);
+    const remaining = total % 60;
+    if (hours > 0) {
+      return `${hours}:${String(minutes).padStart(2, "0")}:${String(remaining).padStart(2, "0")}`;
+    }
+    return `${minutes}:${String(remaining).padStart(2, "0")}`;
+  }
+
+  buildAudioPlayer(item, audioSource) {
+    const audioCard = document.createElement("div");
+    audioCard.className = "voice-inbox-detail-audio-card";
+    if (!audioSource) {
+      const missing = document.createElement("div");
+      missing.className = "voice-inbox-detail-audio-missing";
+      missing.textContent = item.audioDeleted
+        ? "录音文件已删除，文本内容仍已保留。"
+        : "音频文件不存在或已被移除，无法播放。";
+      audioCard.appendChild(missing);
+      return audioCard;
+    }
+    const audio = document.createElement("audio");
+    audio.preload = "metadata";
+    audio.src = audioSource;
+    audio.className = "voice-inbox-detail-audio";
+    audio.setAttribute("aria-label", `播放 ${item.title}`);
+    const controls = document.createElement("div");
+    controls.className = "voice-inbox-audio-controls";
+    const play = document.createElement("button");
+    play.type = "button";
+    play.className = "voice-inbox-audio-button voice-inbox-audio-play";
+    play.title = "播放";
+    play.setAttribute("aria-label", "播放");
+    setIcon(play, "play");
+    const time = document.createElement("span");
+    time.className = "voice-inbox-audio-time";
+    const seek = document.createElement("input");
+    seek.type = "range";
+    seek.className = "voice-inbox-audio-seek";
+    seek.min = "0";
+    seek.max = "1000";
+    seek.step = "1";
+    seek.value = "0";
+    seek.setAttribute("aria-label", "播放进度");
+    const mute = document.createElement("button");
+    mute.type = "button";
+    mute.className = "voice-inbox-audio-button";
+    mute.title = "静音";
+    mute.setAttribute("aria-label", "静音");
+    setIcon(mute, "volume-2");
+    const speed = document.createElement("button");
+    speed.type = "button";
+    speed.className = "voice-inbox-audio-button voice-inbox-audio-speed";
+    speed.textContent = "1×";
+    speed.title = "播放速度 1×（点击切换）";
+    speed.setAttribute("aria-label", "切换播放速度");
+    controls.append(play, time, seek, mute, speed);
+    audioCard.append(audio, controls);
+
+    const initialDuration =
+      Number(item.durationMs) > 0 ? Number(item.durationMs) / 1000 : 0;
+    const totalDuration = () =>
+      Number.isFinite(audio.duration) && audio.duration > 0
+        ? audio.duration
+        : initialDuration;
+    const updateTime = () => {
+      const total = totalDuration();
+      const current = Number.isFinite(audio.currentTime) ? audio.currentTime : 0;
+      time.textContent = `${this.formatPlaybackTime(current)} / ${
+        total > 0 ? this.formatPlaybackTime(total) : "--:--"
+      }`;
+      const progress = total > 0 ? Math.min(100, (current / total) * 100) : 0;
+      seek.value = String(Math.round(progress * 10));
+      seek.style.setProperty("--voice-inbox-audio-progress", `${progress}%`);
+    };
+    const syncPlay = () => {
+      const playing = !audio.paused && !audio.ended;
+      setIcon(play, playing ? "pause" : "play");
+      play.title = playing ? "暂停" : "播放";
+      play.setAttribute("aria-label", playing ? "暂停" : "播放");
+      audioCard.classList.toggle("is-playing", playing);
+    };
+    const syncMute = () => {
+      const muted = audio.muted || audio.volume === 0;
+      setIcon(mute, muted ? "volume-x" : "volume-2");
+      mute.title = muted ? "取消静音" : "静音";
+      mute.setAttribute("aria-label", muted ? "取消静音" : "静音");
+    };
+    play.addEventListener("click", async () => {
+      try {
+        if (audio.paused) await audio.play();
+        else audio.pause();
+      } catch (error) {
+        new Notice(`声笺：无法播放音频。${readableError(error)}`);
+      }
+    });
+    seek.addEventListener("input", () => {
+      const total = totalDuration();
+      if (total > 0 && audio.readyState >= 1) {
+        audio.currentTime = (Number(seek.value) / 1000) * total;
+      }
+    });
+    mute.addEventListener("click", () => {
+      audio.muted = !audio.muted;
+      syncMute();
+    });
+    const speeds = [1, 1.25, 1.5, 2];
+    let speedIndex = 0;
+    speed.addEventListener("click", () => {
+      speedIndex = (speedIndex + 1) % speeds.length;
+      audio.playbackRate = speeds[speedIndex];
+      speed.textContent = `${speeds[speedIndex]}×`;
+      speed.title = `播放速度 ${speeds[speedIndex]}×（点击切换）`;
+    });
+    audio.addEventListener("loadedmetadata", updateTime);
+    audio.addEventListener("durationchange", updateTime);
+    audio.addEventListener("timeupdate", updateTime);
+    audio.addEventListener("seeked", updateTime);
+    audio.addEventListener("play", syncPlay);
+    audio.addEventListener("pause", syncPlay);
+    audio.addEventListener("ended", syncPlay);
+    audio.addEventListener("volumechange", syncMute);
+    updateTime();
+    syncPlay();
+    syncMute();
+    return audioCard;
+  }
+
+  renderDetail(item) {
+    const wrap = document.createElement("div");
+    wrap.className = "voice-inbox-detail-content";
+
+    const head = document.createElement("header");
+    head.className = "voice-inbox-detail-head";
+    const titleRow = document.createElement("div");
+    titleRow.className = "voice-inbox-detail-title-row";
+    const title = document.createElement("h1");
+    title.className = "voice-inbox-detail-title";
+    title.textContent = item.title;
+    const editTitle = document.createElement("button");
+    editTitle.type = "button";
+    editTitle.className = "clickable-icon voice-inbox-detail-title-edit";
+    editTitle.title = "修改录音标题";
+    editTitle.setAttribute("aria-label", "修改录音标题");
+    setIcon(editTitle, "pencil");
+    editTitle.addEventListener("click", () => this.promptEditRecordingTitle(item));
+    titleRow.append(title, editTitle);
+    const meta = document.createElement("div");
+    meta.className = "voice-inbox-detail-meta";
+    const metaParts = [];
+    if (item.createdAtLabel) metaParts.push(item.createdAtLabel);
+    metaParts.push(
+      Number(item.durationMs) > 0
+        ? `时长 ${core.formatDurationMs(item.durationMs)}`
+        : "时长 未知"
+    );
+    if (item.audioDeleted) metaParts.push("音频已删除");
+    if (item.textDeleted) metaParts.push("文本已删除");
+    meta.textContent = metaParts.join(" · ");
+    meta.appendChild(document.createTextNode(" · "));
+    const statusBadge = document.createElement("span");
+    statusBadge.className = `voice-inbox-status is-${item.status}`;
+    statusBadge.textContent = item.textDeleted
+      ? "文本已删除"
+      : item.audioDeleted
+        ? "音频已删除"
+        : core.statusLabel(item.status);
+    meta.appendChild(statusBadge);
+    head.append(titleRow, meta, this.renderTagEditor(item));
+    wrap.appendChild(head);
+
+    const audioFile = this.plugin.app.vault.getAbstractFileByPath(normalizePath(item.audioPath));
+    let audioSource = "";
+    if (audioFile instanceof TFile) {
+      try {
+        audioSource = this.plugin.app.vault.adapter.getResourcePath(
+          normalizePath(item.audioPath)
+        );
+      } catch {
+        audioSource = "";
+      }
+    }
+    wrap.appendChild(this.buildAudioPlayer(item, audioSource));
+
+    const actions = document.createElement("div");
+    actions.className = "voice-inbox-detail-actions";
+    actions.appendChild(
+      createButton("打开笔记", () => this.openItemNote(item), {
+        icon: "file-text",
+        secondary: true
+      })
+    );
+    if (item.status === "failed" && !item.audioDeleted) {
+      actions.appendChild(
+        createButton("重试转写", () => this.plugin.retryItem(item.id), {
+          icon: "rotate-ccw",
+          secondary: true
+        })
+      );
+    }
+    if (item.textDeleted && !item.audioDeleted) {
+      actions.appendChild(
+        createButton("重新转写", () => this.plugin.retryItem(item.id), {
+          icon: "rotate-ccw",
+          secondary: true
+        })
+      );
+    }
+    if (item.status === "done" && item.transcript) {
+      actions.appendChild(
+        createButton(
+          item.polishedText ? "重新润色" : "AI 润色",
+          () => this.plugin.polishItem(item.id),
+          {
+            icon: "sparkles",
+            secondary: true,
+            disabled: item.polishStatus === "processing"
+          }
+        )
+      );
+      actions.appendChild(
+        createButton(
+          item.titleStatus === "processing" ? "标题生成中" : "生成标题",
+          () => this.plugin.generateTitle(item.id),
+          {
+            icon: "type",
+            secondary: true,
+            disabled: item.titleStatus === "processing"
+          }
+        )
+      );
+      actions.appendChild(
+        createButton(
+          item.summaryOwner !== false && item.meetingSummary ? "重新生成纪要" : "生成会议纪要",
+          () =>
+            item.sessionId
+              ? this.plugin.summarizeSession(item.sessionId)
+              : this.plugin.summarizeItem(item.id),
+          {
+            icon: "notebook-pen",
+            secondary: true,
+            disabled: item.summaryStatus === "processing"
+          }
+        )
+      );
+    }
+    if (item.status !== "processing") {
+      const remove = createButton(
+        "删除",
+        () => this.plugin.deleteQueueItem(item.id),
+        { icon: "trash-2", secondary: true }
+      );
+      remove.classList.add("voice-inbox-danger-button");
+      actions.appendChild(remove);
+    }
+    wrap.appendChild(actions);
+
+    const rawTranscript =
+      core.itemTranscript(item) ||
+      (item.status !== "done" ? String(item.liveDraft || "") : "");
+    let transcriptEmpty = "尚未转写。";
+    if (item.textDeleted) {
+      transcriptEmpty = item.audioDeleted
+        ? "录音文件和转写文本均已删除。"
+        : "文本已删除，音频仍已保留，可点击“重新转写”。";
+    } else if (item.status === "processing") transcriptEmpty = "正在转写，请稍候…";
+    else if (item.status === "pending") transcriptEmpty = "等待转写…";
+    else if (item.status === "failed") transcriptEmpty = item.error || "转写失败。";
+    else transcriptEmpty = "转写服务返回了空文本。";
+    wrap.appendChild(
+      this.buildDetailSection("转写内容", rawTranscript, {
+        key: "transcript",
+        iconName: "file-text",
+        modifier: "voice-inbox-detail-transcript",
+        emptyText: transcriptEmpty
+      })
+    );
+
+    if (item.status === "done") {
+      const polishedText = String(item.polishedText || "");
+      wrap.appendChild(
+        this.buildDetailSection("AI 润色", item.polishedText, {
+          key: "polish",
+          iconName: "sparkles",
+          modifier: "voice-inbox-detail-polish",
+          renderBody: polishedText
+            ? (body) => this.renderPolishedSpeakerBody(body, item)
+            : undefined,
+          emptyText:
+            item.polishStatus === "processing"
+              ? "正在润色…"
+              : "尚未润色。点击上方“AI 润色”生成。"
+        })
+      );
+      const summarySource = this.plugin
+        .sessionItems(item)
+        .find((candidate) => candidate.summaryOwner !== false && candidate.meetingSummary);
+      const summaryText =
+        summarySource?.meetingSummary ||
+        (item.summaryOwner !== false ? item.meetingSummary : "");
+      wrap.appendChild(
+        this.buildDetailSection("会议纪要", summaryText, {
+          key: "summary",
+          iconName: "notebook-pen",
+          modifier: "voice-inbox-detail-summary",
+          emptyText:
+            item.summaryStatus === "processing"
+              ? "正在生成会议纪要…"
+              : "尚未生成会议纪要。点击上方“生成会议纪要”生成。"
+        })
+      );
+    }
+    return wrap;
+  }
+
+  async openItemNote(item) {
+    const file = this.plugin.app.vault.getAbstractFileByPath(normalizePath(item.notePath));
+    if (file instanceof TFile) {
+      await this.plugin.app.workspace.getLeaf(true).openFile(file);
+    } else {
+      new Notice(`声笺：找不到笔记 ${item.notePath}`);
+    }
+  }
+}
+
+class VoiceInboxSettingTab extends PluginSettingTab {
+  constructor(app, plugin) {
+    super(app, plugin);
+    this.plugin = plugin;
+    this.magpieModelCache = new Map();
+    this.activeSettingsTab = "general";
+  }
+
+  getMagpieModels(baseUrl, kind) {
+    const key = `${kind}|${String(baseUrl || "").trim().replace(/\/+$/g, "")}`;
+    return this.magpieModelCache.get(key) || [];
+  }
+
+  buildMagpieModelSetting(containerEl, options) {
+    const baseUrl = String(options.baseUrl || MAGPIE_DEFAULT_BASE_URL).trim();
+    const cached = this.getMagpieModels(baseUrl, options.kind);
+    const current = String(options.value || "");
+    const ids = new Set(cached.map((model) => model.id));
+    const setting = new Setting(containerEl)
+      .setName(options.name)
+      .setDesc(options.description);
+    setting.addDropdown((dropdown) => {
+      if (current && !ids.has(current)) {
+        dropdown.addOption(current, `${current}（当前）`);
+        ids.add(current);
+      }
+      for (const model of cached) {
+        const label =
+          model.label && model.label !== model.id
+            ? `${model.label}（${model.id}）`
+            : model.id;
+        dropdown.addOption(model.id, label);
+      }
+      if (!ids.size) dropdown.addOption("", "点击右侧按钮获取模型");
+      dropdown.setValue(current || cached[0]?.id || "").onChange(async (value) => {
+        if (value) await options.onSelect(value);
+      });
+    });
+    setting.addButton((button) => {
+      button.setButtonText(cached.length ? "刷新模型" : "获取模型").onClick(async () => {
+        button.buttonEl.disabled = true;
+        button.setButtonText("获取中…");
+        const requestBaseUrl = String(
+          options.getBaseUrl ? options.getBaseUrl() : baseUrl || MAGPIE_DEFAULT_BASE_URL
+        ).trim();
+        try {
+          const models = await this.plugin.fetchMagpieModels(options.kind, {
+            baseUrl: requestBaseUrl,
+            apiKey: options.getApiKey ? options.getApiKey() : options.apiKey
+          });
+          this.magpieModelCache.set(
+            `${options.kind}|${requestBaseUrl.replace(/\/+$/g, "")}`,
+            models
+          );
+          const selected = String(
+            options.getValue ? options.getValue() : options.value || ""
+          ).trim();
+          if (!models.some((model) => model.id === selected)) {
+            await options.onSelect(models[0].id);
+          }
+          this.display();
+          new Notice(`声笺：已从 Magpie 获取 ${models.length} 个模型。`);
+        } catch (error) {
+          new Notice(`声笺：获取 Magpie 模型失败。${readableError(error)}`);
+          button.buttonEl.disabled = false;
+          button.setButtonText("重试");
+        }
+      });
+    });
+  }
+
+  renderProviderField(containerEl, providerId, fieldKey) {
+    const meta = PROVIDER_FIELD_META[fieldKey] || { label: fieldKey, description: "" };
+    const config = core.providerConfig(this.plugin.settings, providerId);
+    const definition = core.providerDefinition(providerId);
+    let placeholder = meta.placeholder || "";
+    if (fieldKey === "baseUrl" && providerId === "whisper-cpp") {
+      placeholder = "http://127.0.0.1:8080/inference";
+    } else if (fieldKey === "baseUrl") {
+      placeholder = definition.defaults.baseUrl || placeholder;
+    } else if (fieldKey === "model" && definition.defaults.model) {
+      placeholder = definition.defaults.model;
+    }
+    const saveValue = async (value) => {
+      this.plugin.settings.providerConfigs[providerId][fieldKey] = value;
+      await this.plugin.saveState();
+    };
+
+    if (providerId === "magpie" && fieldKey === "model") {
+      this.buildMagpieModelSetting(containerEl, {
+        name: meta.label,
+        description: "点击“获取模型”读取本机 Magpie 可用的语音转写模型，选择后自动保存。",
+        kind: "transcription",
+        baseUrl: String(config.baseUrl || MAGPIE_DEFAULT_BASE_URL),
+        value: String(config.model || ""),
+        getBaseUrl: () =>
+          core.providerConfig(this.plugin.settings, "magpie").baseUrl || MAGPIE_DEFAULT_BASE_URL,
+        getApiKey: () => core.providerConfig(this.plugin.settings, "magpie").apiKey || "",
+        getValue: () => core.providerConfig(this.plugin.settings, "magpie").model || "",
+        onSelect: saveValue
+      });
+      return;
+    }
+
+    const setting = new Setting(containerEl)
+      .setName(meta.label)
+      .setDesc(meta.description || "");
+
+    if (meta.type === "toggle") {
+      setting.addToggle((toggle) =>
+        toggle.setValue(Boolean(config[fieldKey])).onChange((value) => saveValue(value))
+      );
+      return;
+    }
+    if (meta.type === "select") {
+      setting.addDropdown((dropdown) => {
+        for (const [value, label] of meta.options || []) dropdown.addOption(value, label);
+        dropdown.setValue(String(config[fieldKey] ?? "")).onChange(async (value) => {
+          if (fieldKey === "billingMode") {
+            const currentUrl = core.providerConfig(this.plugin.settings, providerId).baseUrl;
+            if (!currentUrl || Object.values(XIAOMI_BASE_URLS).includes(currentUrl)) {
+              this.plugin.settings.providerConfigs[providerId].baseUrl =
+                XIAOMI_BASE_URLS[value] || currentUrl;
+            }
+          }
+          await saveValue(value);
+          if (fieldKey === "billingMode") this.display();
+        });
+      });
+      return;
+    }
+    if (meta.multiline) {
+      setting.addTextArea((text) =>
+        text
+          .setPlaceholder(placeholder)
+          .setValue(String(config[fieldKey] || ""))
+          .onChange((value) => saveValue(value))
+      );
+      return;
+    }
+    setting.addText((text) => {
+      if (meta.secret) text.inputEl.type = "password";
+      text
+        .setPlaceholder(placeholder)
+        .setValue(String(config[fieldKey] || ""))
+        .onChange((value) => saveValue(value));
+    });
+  }
+
+  renderSettingsTabs(containerEl) {
+    const tabs = [
+      ["general", "通用"],
+      ["transcription", "转写服务"],
+      ["ai", "AI 服务"],
+      ["prompts", "提示词"],
+      ["queue", "队列"]
+    ];
+    const bar = containerEl.createDiv({ cls: "voice-inbox-settings-tabs" });
+    for (const [id, label] of tabs) {
+      const button = bar.createEl("button", {
+        text: label,
+        cls: `voice-inbox-settings-tab${this.activeSettingsTab === id ? " is-active" : ""}`
+      });
+      button.type = "button";
+      button.addEventListener("click", () => {
+        this.activeSettingsTab = id;
+        this.display();
+      });
+    }
+  }
+
+  getTranscriptionSlotValue(slotIndex) {
+    if (slotIndex === 0) return this.plugin.settings.provider || "";
+    return String(this.plugin.settings.fallbackProviders?.[slotIndex - 1] || "");
+  }
+
+  async setTranscriptionSlot(slotIndex, providerId) {
+    const settings = this.plugin.settings;
+    const fallbacks = [0, 1].map((index) =>
+      String(settings.fallbackProviders?.[index] || "")
+    );
+    if (slotIndex === 0) {
+      if (!core.providerDefinition(providerId)) return;
+      settings.provider = providerId;
+      settings.fallbackProviders = fallbacks.map((id) => (id === providerId ? "" : id));
+    } else {
+      const position = slotIndex - 1;
+      const next = String(providerId || "");
+      if (next && next === settings.provider) return;
+      for (let index = 0; index < fallbacks.length; index += 1) {
+        if (index !== position && fallbacks[index] === next) fallbacks[index] = "";
+      }
+      fallbacks[position] = core.providerDefinition(next) ? next : "";
+      settings.fallbackProviders = fallbacks;
+    }
+    await this.plugin.saveState();
+    this.display();
+  }
+
+  async moveTranscriptionSlot(slotIndex, offset) {
+    const settings = this.plugin.settings;
+    const active = core.transcriptionServiceIds(settings);
+    const current = this.getTranscriptionSlotValue(slotIndex);
+    const position = active.indexOf(current);
+    const target = position + offset;
+    if (position < 0 || target < 0 || target >= active.length) return;
+    [active[position], active[target]] = [active[target], active[position]];
+    settings.provider = active[0];
+    settings.fallbackProviders = [active[1] || "", active[2] || ""];
+    await this.plugin.saveState();
+    this.display();
+  }
+
+  renderServiceSlotHead(slotEl, title, options = {}) {
+    const head = slotEl.createDiv({ cls: "voice-inbox-service-slot-head" });
+    head.createEl("h4", {
+      text: title,
+      cls: "voice-inbox-service-slot-title"
+    });
+    const actions = head.createDiv({ cls: "voice-inbox-service-slot-order" });
+    for (const [offset, iconName, label] of [
+      [-1, "arrow-up", "上移"],
+      [1, "arrow-down", "下移"]
+    ]) {
+      const button = actions.createEl("button", {
+        cls: "voice-inbox-service-order-button"
+      });
+      button.type = "button";
+      button.title = `${label}${title}`;
+      button.setAttribute("aria-label", `${label}${title}`);
+      setIcon(button, iconName);
+      button.disabled =
+        offset < 0 ? options.canMoveUp === false : options.canMoveDown === false;
+      button.addEventListener("click", () => {
+        if (typeof options.onMove === "function") options.onMove(offset);
+      });
+    }
+  }
+
+  renderTranscriptionServiceSlots(containerEl) {
+    const settings = this.plugin.settings;
+    const labels = ["主服务", "备用服务 1", "备用服务 2"];
+    const activeValues = core.transcriptionServiceIds(settings);
+    for (let slotIndex = 0; slotIndex < 3; slotIndex += 1) {
+      const value = this.getTranscriptionSlotValue(slotIndex);
+      const slotEl = containerEl.createDiv({
+        cls: `voice-inbox-service-slot${slotIndex === 0 ? " is-primary" : ""}`
+      });
+      const position = value ? activeValues.indexOf(value) : -1;
+      this.renderServiceSlotHead(slotEl, labels[slotIndex], {
+        canMoveUp: position > 0,
+        canMoveDown: position >= 0 && position < activeValues.length - 1,
+        onMove: (offset) => void this.moveTranscriptionSlot(slotIndex, offset)
+      });
+      slotEl.createEl("p", {
+        text:
+          slotIndex === 0
+            ? "主服务失败后，会按顺序自动尝试下方已配置的备用服务。"
+            : "可留空。只有前面的服务失败时才会调用。",
+        cls: "setting-item-description"
+      });
+      const fallbacks = [0, 1].map((index) =>
+        String(settings.fallbackProviders?.[index] || "")
+      );
+      const excluded = new Set(
+        slotIndex === 0
+          ? []
+          : [settings.provider, ...fallbacks.filter((_, index) => index !== slotIndex - 1)]
+      );
+      new Setting(slotEl)
+        .setName("服务")
+        .setDesc("每个服务商会单独保存 URL、密钥和模型，切换服务不会丢失配置。")
+        .addDropdown((dropdown) => {
+          if (slotIndex > 0) dropdown.addOption("", "不使用");
+          for (const [providerId, definition] of Object.entries(core.PROVIDER_DEFINITIONS)) {
+            if (excluded.has(providerId)) continue;
+            dropdown.addOption(providerId, `${definition.group} · ${definition.label}`);
+          }
+          dropdown.setValue(value).onChange((next) => {
+            void this.setTranscriptionSlot(slotIndex, next);
+          });
+        });
+      if (!value) continue;
+      const definition = core.providerDefinition(value);
+      if (!definition) continue;
+      slotEl.createEl("p", {
+        text: definition.description,
+        cls: "setting-item-description voice-inbox-provider-description"
+      });
+      const configError = core.validateProviderConfig(
+        value,
+        core.providerConfig(settings, value)
+      );
+      if (configError) {
+        slotEl.createEl("p", {
+          text: `配置待完善：${configError}`,
+          cls: "voice-inbox-service-warning"
+        });
+      }
+      for (const fieldKey of definition.fields) {
+        this.renderProviderField(slotEl, value, fieldKey);
+      }
+    }
+  }
+
+  getTextAiServiceSlots() {
+    const existing = core.textAiServices(this.plugin.settings);
+    const defaults = core.defaultTextAiServices();
+    const services = [0, 1, 2].map((index) => existing[index] || { ...defaults[index] });
+    this.plugin.settings.textAiServices = services;
+    return services;
+  }
+
+  async saveTextAiServices() {
+    core.syncPrimaryTextAiFields(this.plugin.settings);
+    await this.plugin.saveState();
+  }
+
+  async moveTextAiServiceSlot(slotIndex, offset) {
+    const services = this.getTextAiServiceSlots();
+    const target = slotIndex + offset;
+    if (target < 0 || target >= services.length) return;
+    [services[slotIndex], services[target]] = [services[target], services[slotIndex]];
+    services[0].enabled = true;
+    this.plugin.settings.textAiServices = services;
+    await this.saveTextAiServices();
+    this.display();
+  }
+
+  renderTextAiServiceSlot(containerEl, slotIndex, service, label) {
+    const slotEl = containerEl.createDiv({
+      cls: `voice-inbox-service-slot${slotIndex === 0 ? " is-primary" : ""}`
+    });
+    this.renderServiceSlotHead(slotEl, label, {
+      canMoveUp: slotIndex > 0,
+      canMoveDown: slotIndex < 2,
+      onMove: (offset) => void this.moveTextAiServiceSlot(slotIndex, offset)
+    });
+    if (slotIndex === 0) {
+      slotEl.createEl("p", {
+        text: "主服务失败后，会按顺序自动尝试已启用的备用服务。",
+        cls: "setting-item-description"
+      });
+    } else {
+      new Setting(slotEl)
+        .setName(`启用${label}`)
+        .setDesc("开启后才会参与失败降级；未启用时不会发送请求。")
+        .addToggle((toggle) =>
+          toggle.setValue(Boolean(service.enabled)).onChange(async (value) => {
+            service.enabled = value;
+            await this.saveTextAiServices();
+            this.display();
+          })
+        );
+      if (!service.enabled) return;
+      slotEl.createEl("p", {
+        text: "只有前面的服务失败时才会调用。",
+        cls: "setting-item-description"
+      });
+    }
+    new Setting(slotEl)
+      .setName("AI 服务预设")
+      .setDesc("选择预设会更新下方 Base URL 和模型。Magpie 使用本机网关，无需 API Key。")
+      .addDropdown((dropdown) => {
+        for (const [presetId, preset] of Object.entries(TEXT_AI_PRESETS)) {
+          dropdown.addOption(presetId, preset.label);
+        }
+        dropdown.setValue(service.preset || "siliconflow").onChange(async (value) => {
+          const preset = TEXT_AI_PRESETS[value];
+          service.preset = value;
+          if (preset?.baseUrl) service.baseUrl = preset.baseUrl;
+          if (preset?.model) service.model = preset.model;
+          await this.saveTextAiServices();
+          this.display();
+        });
+      });
+    new Setting(slotEl)
+      .setName("AI Base URL")
+      .setDesc("可填写服务根地址、/v1 地址或完整 /chat/completions 地址。")
+      .addText((text) =>
+        text
+          .setPlaceholder("https://api.siliconflow.cn/v1")
+          .setValue(service.baseUrl || "")
+          .onChange(async (value) => {
+            service.baseUrl = value;
+            await this.saveTextAiServices();
+          })
+      );
+    new Setting(slotEl)
+      .setName("AI API Key")
+      .setDesc(
+        service.preset === "magpie"
+          ? "Magpie 本机网关不需要 API Key；这里保留的旧密钥不会发送给本机 Magpie。"
+          : "保存在本机插件 data.json 中；本地无鉴权服务可留空。"
+      )
+      .addText((text) => {
+        text.inputEl.type = "password";
+        text
+          .setPlaceholder("填写 AI 文本服务密钥")
+          .setValue(service.apiKey || "")
+          .onChange(async (value) => {
+            service.apiKey = value;
+            await this.saveTextAiServices();
+          });
+      });
+    if (service.preset === "magpie") {
+      this.buildMagpieModelSetting(slotEl, {
+        name: "AI 模型",
+        description:
+          "点击“获取模型”读取本机 Magpie 可用的对话模型。用于 AI 润色、自动标题和会议纪要，选择后自动保存。",
+        kind: "chat",
+        baseUrl: String(service.baseUrl || "").trim() || MAGPIE_DEFAULT_BASE_URL,
+        value: String(service.model || ""),
+        getBaseUrl: () => service.baseUrl || MAGPIE_DEFAULT_BASE_URL,
+        getApiKey: () => service.apiKey || "",
+        getValue: () => service.model || "",
+        onSelect: async (value) => {
+          service.model = value;
+          await this.saveTextAiServices();
+        }
+      });
+    } else {
+      new Setting(slotEl)
+        .setName("AI 模型")
+        .setDesc("用于 AI 润色（含说话人标注）、自动标题和会议纪要的对话模型。")
+        .addText((text) =>
+          text
+            .setPlaceholder("Qwen/Qwen2.5-7B-Instruct")
+            .setValue(service.model || "")
+            .onChange(async (value) => {
+              service.model = value;
+              await this.saveTextAiServices();
+            })
+        );
+    }
+    new Setting(slotEl)
+      .setName("AI 温度")
+      .setDesc("越低越稳定。整理事实类内容建议保持 0.1 到 0.3。")
+      .addSlider((slider) =>
+        slider
+          .setLimits(0, 1.5, 0.1)
+          .setValue(clamp(Number(service.temperature) || 0, 0, 1.5))
+          .setDynamicTooltip()
+          .onChange(async (value) => {
+            service.temperature = value;
+            await this.saveTextAiServices();
+          })
+      );
+  }
+
+  renderTextAiServiceSlots(containerEl) {
+    const services = this.getTextAiServiceSlots();
+    const labels = ["主服务", "备用服务 1", "备用服务 2"];
+    for (let slotIndex = 0; slotIndex < 3; slotIndex += 1) {
+      this.renderTextAiServiceSlot(containerEl, slotIndex, services[slotIndex], labels[slotIndex]);
+    }
+  }
+
+  display() {
+    let { containerEl } = this;
+    containerEl.empty();
+    containerEl.createEl("h2", { text: "声笺 Voice Inbox" });
+    containerEl.createEl("p", {
+      text: "录音只保存在本地仓库。只有你在下方配置转写服务后，音频才会在转写时发送给该服务。"
+    });
+    this.renderSettingsTabs(containerEl);
+    containerEl = containerEl.createDiv({ cls: "voice-inbox-settings-tab-body" });
+    const activeTab = this.activeSettingsTab;
+
+    if (activeTab === "general") {
+    containerEl.createEl("h3", { text: "文件与队列" });
+    new Setting(containerEl)
+      .setName("录音文件夹")
+      .setDesc("录音文件保存位置，会按日期建立子文件夹。")
+      .addText((text) =>
+        text
+          .setPlaceholder("附件/录音")
+          .setValue(this.plugin.settings.audioFolder)
+          .onChange(async (value) => {
+            this.plugin.settings.audioFolder = value;
+            await this.plugin.saveState();
+          })
+      );
+    new Setting(containerEl)
+      .setName("录音笔记文件夹")
+      .setDesc("每次录音会追加到当天的 Markdown 笔记。")
+      .addText((text) =>
+        text
+          .setPlaceholder("碎片/录音")
+          .setValue(this.plugin.settings.noteFolder)
+          .onChange(async (value) => {
+            this.plugin.settings.noteFolder = value;
+            await this.plugin.saveState();
+          })
+      );
+    new Setting(containerEl)
+      .setName("录音完成后自动转写")
+      .setDesc("关闭后录音仍会进入队列，你需要手动点击处理队列。")
+      .addToggle((toggle) =>
+        toggle.setValue(Boolean(this.plugin.settings.autoTranscribe)).onChange(async (value) => {
+          this.plugin.settings.autoTranscribe = value;
+          await this.plugin.saveState();
+        })
+      );
+
+    containerEl.createEl("h3", { text: "录音显示" });
+    new Setting(containerEl)
+      .setName("工作台列表显示")
+      .setDesc("近期录音片段：按录音逐条列出；近期录音笔记：按笔记列出，同一笔记只显示最新一条。")
+      .addDropdown((dropdown) =>
+        dropdown
+          .addOption("clips", "近期录音片段")
+          .addOption("notes", "近期录音笔记")
+          .setValue(this.plugin.settings.recentListMode === "notes" ? "notes" : "clips")
+          .onChange(async (value) => {
+            this.plugin.settings.recentListMode = value === "notes" ? "notes" : "clips";
+            await this.plugin.saveState();
+            this.plugin.refreshViews();
+          })
+      );
+    new Setting(containerEl)
+      .setName("工作台列表内容")
+      .setDesc("大纲标题：显示录音标题，无标题时回退音频文件名；文件名：显示录音文件名。")
+      .addDropdown((dropdown) =>
+        dropdown
+          .addOption("heading", "大纲标题")
+          .addOption("filename", "文件名")
+          .setValue(this.plugin.settings.recentClipTitleMode === "filename" ? "filename" : "heading")
+          .onChange(async (value) => {
+            this.plugin.settings.recentClipTitleMode = value === "filename" ? "filename" : "heading";
+            await this.plugin.saveState();
+            this.plugin.refreshViews();
+          })
+      );
+    new Setting(containerEl)
+      .setName("录音状态提示")
+      .setDesc("录音时是否额外显示状态提示。顶部横条可拖动把手移动，双击恢复居中，也可隐藏；隐藏后可从录音台或命令面板重新显示。全屏浮窗可查看状态并结束录音。")
+      .addDropdown((dropdown) =>
+        dropdown
+          .addOption("none", "无特别提示")
+          .addOption("strip", "顶部横条")
+          .addOption("fullscreen", "全屏浮窗")
+          .setValue(
+            ["none", "strip", "fullscreen"].includes(this.plugin.settings.recordingDisplay)
+              ? this.plugin.settings.recordingDisplay
+              : "none"
+          )
+          .onChange(async (value) => {
+            this.plugin.settings.recordingDisplay = ["none", "strip", "fullscreen"].includes(value)
+              ? value
+              : "none";
+            await this.plugin.saveState();
+            this.plugin.updateRecordingDisplay();
+          })
+      );
+    new Setting(containerEl)
+      .setName("顶部横条实时文字")
+      .setDesc("边录边转写时，在录音顶部横条下方显示最新的两行文字；可随时隐藏或重新显示，拖动文字区域底部调整柄可设置显示更多行（2–12 行）。")
+      .addToggle((toggle) =>
+        toggle
+          .setValue(this.plugin.settings.recordingStripLiveText !== false)
+          .onChange(async (value) => {
+            this.plugin.settings.recordingStripLiveText = value;
+            await this.plugin.saveState();
+            this.plugin.updateRecordingDisplay();
+          })
+      );
+    new Setting(containerEl)
+      .setName("界面缩放")
+      .setDesc("调整声笺录音台与录音列表的界面大小，仅作用于本插件的视图。")
+      .addSlider((slider) =>
+        slider
+          .setLimits(80, 140, 5)
+          .setValue(clamp(Number(this.plugin.settings.interfaceScale) || 100, 80, 140))
+          .setDynamicTooltip()
+          .onChange(async (value) => {
+            this.plugin.settings.interfaceScale = value;
+            this.plugin.applyInterfaceScale();
+            await this.plugin.saveState();
+          })
+      )
+      .addExtraButton((button) =>
+        button
+          .setIcon("rotate-ccw")
+          .setTooltip("恢复 100%")
+          .onClick(async () => {
+            this.plugin.settings.interfaceScale = 100;
+            this.plugin.applyInterfaceScale();
+            await this.plugin.saveState();
+            this.display();
+          })
+      );
+
+    }
+
+    if (activeTab === "transcription") {
+    containerEl.createEl("h3", { text: "转写服务" });
+    this.renderTranscriptionServiceSlots(containerEl);
+
+    containerEl.createEl("h3", { text: "边录边转写" });
+    new Setting(containerEl)
+      .setName("边录边转写（实时文字）")
+      .setDesc("开启后，录音保持为一条连续音频；录音期间每隔几秒把最近的音频送去做实时转写，文字会追加显示在录音台。录音过程中也可在录音台、顶部横条或录音列表随时开启或关闭实时转写，主录音都不会中断。")
+      .addToggle((toggle) =>
+        toggle.setValue(Boolean(this.plugin.settings.liveTranscription)).onChange(async (value) => {
+          await this.plugin.setRecordingLiveTranscription(value);
+        })
+      );
+    new Setting(containerEl)
+      .setName("实时文字刷新间隔")
+      .setDesc("每隔几秒追加刷新一次实时文字，可设置 3–30 秒。间隔越短越实时，但请求次数和费用越高。")
+      .addSlider((slider) =>
+        slider
+          .setLimits(3, 30, 1)
+          .setValue(clamp(Number(this.plugin.settings.liveRefreshSeconds) || 5, 3, 30))
+          .setDynamicTooltip()
+          .onChange(async (value) => {
+            this.plugin.settings.liveRefreshSeconds = value;
+            await this.plugin.saveState();
+          })
+      );
+
+    }
+
+    if (activeTab === "ai") {
+    containerEl.createEl("h3", { text: "AI 润色与会议纪要" });
+    containerEl.createEl("p", {
+      text: "AI 文本处理使用独立的 OpenAI 兼容 /chat/completions 配置。转写内容、AI 润色与会议纪要分别保存，不会覆盖原始转写；AI 润色会按上下文标注说话人。",
+      cls: "setting-item-description"
+    });
+    this.renderTextAiServiceSlots(containerEl);
+    new Setting(containerEl)
+      .setName("转写完成后自动 AI 润色")
+      .setDesc("只处理已成功转写的文本。失败不会删除原始转写，可在任务卡片中手动重试。")
+      .addToggle((toggle) =>
+        toggle.setValue(Boolean(this.plugin.settings.autoPolish)).onChange(async (value) => {
+          this.plugin.settings.autoPolish = value;
+          await this.plugin.saveState();
+        })
+      );
+    new Setting(containerEl)
+      .setName("整场录音完成后自动生成会议纪要")
+      .setDesc("普通录音在转写完成后生成；边录边转写模式会等待最后一段完成，再聚合整场内容生成一份纪要。")
+      .addToggle((toggle) =>
+        toggle.setValue(Boolean(this.plugin.settings.autoMeetingSummary)).onChange(async (value) => {
+          this.plugin.settings.autoMeetingSummary = value;
+          await this.plugin.saveState();
+        })
+      );
+    new Setting(containerEl)
+      .setName("转写完成后自动生成录音标题")
+      .setDesc("优先使用 AI 文本服务生成，未配置或失败时使用转写开头短句。你手动填写的录音标题不会被自动覆盖。")
+      .addToggle((toggle) =>
+        toggle.setValue(Boolean(this.plugin.settings.autoTitle)).onChange(async (value) => {
+          this.plugin.settings.autoTitle = value;
+          await this.plugin.saveState();
+        })
+      );
+    }
+
+    if (activeTab === "prompts") {
+    containerEl.createEl("h3", { text: "提示词" });
+    new Setting(containerEl)
+      .setName("润色补充要求")
+      .setDesc("可选。会追加到内置润色提示词中，例如术语表、目标读者、格式偏好，或把“说话人 1/2”替换为真实姓名。")
+      .addTextArea((text) =>
+        text
+          .setPlaceholder("例如：保留英文术语；说话人 1 标为张三，说话人 2 标为李四")
+          .setValue(this.plugin.settings.polishPrompt || "")
+          .onChange(async (value) => {
+            this.plugin.settings.polishPrompt = value;
+            await this.plugin.saveState();
+          })
+      );
+    new Setting(containerEl)
+      .setName("标题补充要求")
+      .setDesc("可选。例如：标题包含项目名、控制在 10 个字以内。")
+      .addTextArea((text) =>
+        text
+          .setPlaceholder("例如：标题包含“声笺”或项目名称")
+          .setValue(this.plugin.settings.titlePrompt || "")
+          .onChange(async (value) => {
+            this.plugin.settings.titlePrompt = value;
+            await this.plugin.saveState();
+          })
+      );
+    new Setting(containerEl)
+      .setName("纪要补充要求")
+      .setDesc("可选。例如：按项目分组、突出风险、待办必须标注负责人。")
+      .addTextArea((text) =>
+        text
+          .setPlaceholder("例如：按项目分组，额外增加“下一步建议”")
+          .setValue(this.plugin.settings.summaryPrompt || "")
+          .onChange(async (value) => {
+            this.plugin.settings.summaryPrompt = value;
+            await this.plugin.saveState();
+          })
+      );
+    }
+
+    if (activeTab === "transcription") {
+    containerEl.createEl("h3", { text: "长音频" });
+    new Setting(containerEl)
+      .setName("自动分段")
+      .setDesc("解码音频后按固定时长切段，逐段发送。某段失败后重试会跳过已完成片段。")
+      .addToggle((toggle) =>
+        toggle.setValue(Boolean(this.plugin.settings.splitLongAudio)).onChange(async (value) => {
+          this.plugin.settings.splitLongAudio = value;
+          await this.plugin.saveState();
+        })
+      );
+    new Setting(containerEl)
+      .setName("每段时长")
+      .setDesc("默认 270 秒，适配只接受 5 分钟以内音频的服务。")
+      .addSlider((slider) =>
+        slider
+          .setLimits(60, 900, 30)
+          .setValue(this.plugin.settings.segmentSeconds)
+          .setDynamicTooltip()
+          .onChange(async (value) => {
+            this.plugin.settings.segmentSeconds = value;
+            await this.plugin.saveState();
+          })
+      );
+    new Setting(containerEl)
+      .setName("分段重叠")
+      .setDesc("相邻片段保留少量重叠，合并文本时会自动去除重复部分。")
+      .addSlider((slider) =>
+        slider
+          .setLimits(0, 10, 1)
+          .setValue(this.plugin.settings.overlapSeconds)
+          .setDynamicTooltip()
+          .onChange(async (value) => {
+            this.plugin.settings.overlapSeconds = value;
+            await this.plugin.saveState();
+          })
+      );
+    }
+
+    if (activeTab === "queue") {
+    containerEl.createEl("h3", { text: "队列操作" });
+    new Setting(containerEl)
+      .setName("立即处理")
+      .setDesc("处理当前所有等待中的任务。")
+      .addButton((button) =>
+        button.setButtonText("处理队列").onClick(() => {
+          void this.plugin.processQueue();
+        })
+      );
+    new Setting(containerEl)
+      .setName("失败任务")
+      .setDesc("保留已完成的长音频片段，从失败处继续。")
+      .addButton((button) =>
+        button.setButtonText("重试全部失败项").onClick(() => {
+          void this.plugin.retryFailed();
+        })
+      );
+    }
+  }
+}
+
+module.exports = VoiceInboxPlugin;
