@@ -2,10 +2,16 @@
   "name": "voice-inbox",
   "version": "0.3.26",
   "private": true,
-  "description": "An original Obsidian voice capture and transcription queue plugin.",
+  "description": "Obsidian 声笺：本地优先录音、实时转写、AI 润色与会议纪要插件。",
+  "author": "lhz692",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/lhz692/voice-inbox.git"
+  },
   "scripts": {
     "build": "node build.mjs",
     "check": "node --check main.js && node --check src/main.js && node --check core.js",
-    "test": "node --test"
+    "test": "node --test",
+    "verify:release": "node scripts/verify-release.mjs"
   }
 }

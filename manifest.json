@@ -4,6 +4,7 @@
   "version": "0.3.26",
   "minAppVersion": "1.8.0",
   "description": "本地优先的录音、长音频分段转写与 Obsidian 笔记队列，无授权码和时长门槛。",
-  "author": "Local",
+  "author": "lhz692",
+  "authorUrl": "https://github.com/lhz692",
   "isDesktopOnly": true
 }

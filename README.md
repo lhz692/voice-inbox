@@ -22,34 +22,54 @@
 - **重要操作确认**：停止录音、重新转写、处理队列、AI 润色、生成标题或纪要前都会提示操作影响及可能的服务费用。
 - **显示优化**：支持录音顶部横条、全屏浮窗、实时文字行数调整、可折叠内容区块和界面缩放。
 
-## 快速开始
+## 安装
 
-### 1. 安装插件
+| 安装方式 | 自动更新 | 说明 |
+| --- | --- | --- |
+| [BRAT](#方式一brat当前推荐) | 支持 | 当前推荐，安装后从 GitHub Releases 检查更新 |
+| [手动安装](#方式二手动安装github-releases) | 手动 | 不依赖额外插件，适合离线或指定版本 |
+| Obsidian 社区插件商店 | 支持 | 官方商店上架后可直接搜索安装 |
 
-将以下三个文件复制到 Obsidian 仓库的插件目录：
+### 方式一：BRAT（当前推荐）
 
-```text
-<你的 Obsidian 仓库>/.obsidian/plugins/voice-inbox/
-```
+BRAT 可以直接读取本仓库的 GitHub Releases，并在新版本发布后检查更新。
 
-需要复制的文件：
+1. 打开“设置 → 第三方插件 → 浏览”。
+2. 搜索并安装 **BRAT**，然后启用它。
+3. 打开 BRAT 设置，选择 **Add Beta plugin**；也可以在命令面板执行 `BRAT: Add a beta plugin for testing`。
+4. 输入仓库地址：
 
-```text
-manifest.json
-main.js
-styles.css
-```
+   ```text
+   https://github.com/lhz692/voice-inbox
+   ```
 
-打开 Obsidian：
+5. 选择最新版本并确认安装。
+6. 返回“设置 → 第三方插件”，启用“声笺 Voice Inbox”。
 
-1. 进入“设置 → 第三方插件”。
-2. 关闭安全模式或允许使用社区插件。
-3. 启用“声笺 Voice Inbox”。
-4. 功能区会出现录音和录音列表入口。
+安装后，BRAT 会根据本仓库的 GitHub Releases 检查更新。更新插件代码时不会覆盖本机的 API Key 和插件配置。
 
-仓库中的 `src/main.js`、`core.js`、`test/` 和 `build.mjs` 用于开发与测试；运行插件只需要上面的三个发布文件。
+### 方式二：手动安装（GitHub Releases）
 
-### 2. 配置转写服务
+1. 打开 [GitHub Releases](https://github.com/lhz692/voice-inbox/releases/latest)。
+2. 下载 `voice-inbox-<版本号>.zip`，或者分别下载 `main.js`、`manifest.json`、`styles.css`。
+3. 将文件放入 Obsidian 仓库的以下目录：
+
+   ```text
+   <你的 Obsidian 仓库>/.obsidian/plugins/voice-inbox/
+   ```
+
+   使用压缩包时请先解压，确保 `manifest.json`、`main.js` 和 `styles.css` 直接位于 `voice-inbox` 目录中，不要多套一层文件夹。
+
+4. 重启 Obsidian，或执行命令 `Reload app without saving`。
+5. 打开“设置 → 第三方插件”，启用“声笺 Voice Inbox”。
+
+Release 中还会提供 `versions.json` 和 `SHA256SUMS`；前者供更新系统识别兼容版本，后者用于校验下载文件。
+
+### 方式三：Obsidian 社区插件商店
+
+社区插件商店要求公开源码、规范版本号和包含发布文件的 GitHub Release。本仓库已按这些要求准备；在官方审核收录前，暂不能在“浏览”中直接搜索。正式上架后，可在“设置 → 第三方插件 → 浏览”中搜索 **声笺 Voice Inbox** 安装。
+
+## 配置转写服务
 
 打开“设置 → 声笺 Voice Inbox → 转写服务”：
 
@@ -77,7 +97,7 @@ API Key：你的密钥
 API Key：留空
 ```
 
-### 3. 配置 AI 文本服务（可选）
+## 配置 AI 文本服务（可选）
 
 AI 润色、自动标题和会议纪要使用“AI 服务”页签中的 OpenAI 兼容 `/chat/completions` 配置，与语音转写密钥分开保存。
 
@@ -155,10 +175,10 @@ AI 润色、自动标题和会议纪要使用“AI 服务”页签中的 OpenAI 
 ## 开发与测试
 
 ```bash
-cd voice-inbox
 npm run build
 npm run check
 npm test
+npm run verify:release
 ```
 
 主要文件：
@@ -167,6 +187,17 @@ npm test
 - `core.js`：独立可测试的配置、转写处理和文本逻辑。
 - `styles.css`：插件界面样式。
 - `build.mjs`：将核心逻辑内联到最终 `main.js`。
+- `scripts/verify-release.mjs`：检查插件版本、发布标签和发布文件是否一致。
 - `test/core.test.js`：核心逻辑测试。
 
 Obsidian 桌面端不能直接解析插件目录中的相对模块，因此修改源码后必须运行 `npm run build` 更新发布用的 `main.js`。
+
+发布新版本时，需要同时更新 `manifest.json`、`package.json` 和 `versions.json`，提交并推送代码后，再推送与 `manifest.json` 版本完全一致的 Git 标签。例如：
+
+```bash
+git tag 0.3.26
+git push origin main
+git push origin 0.3.26
+```
+
+GitHub Actions 会自动执行构建和测试，并创建 GitHub Release，上传 `main.js`、`manifest.json`、`styles.css`、`versions.json`、完整压缩包及校验文件。
