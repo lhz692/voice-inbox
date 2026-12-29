@@ -50,6 +50,18 @@
   box-sizing: border-box;
 }
 
+.voice-inbox-hotkey-capture {
+  cursor: pointer;
+  caret-color: transparent;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+
+.voice-inbox-hotkey-capture.is-capturing {
+  border-color: var(--interactive-accent);
+  box-shadow: 0 0 0 2px var(--interactive-accent-hover);
+}
+
 .voice-inbox-controls,
 .voice-inbox-item-actions {
   display: flex;

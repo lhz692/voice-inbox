@@ -45,6 +45,17 @@ test("merges overlapping long-audio transcript segments", () => {
   assert.equal(merged, "今天我们讨论录音转写和笔记整理需要自动分段并保留时间顺序");
 });
 
+test("returns only the newly appended text from an incremental transcript part", () => {
+  const first = core.appendTranscriptPart("", "今天我们讨论实时听写");
+  assert.equal(first.appended, "今天我们讨论实时听写");
+  const second = core.appendTranscriptPart(first.transcript, "今天我们讨论实时听写并立即写入");
+  assert.equal(second.appended, "并立即写入");
+  assert.equal(second.transcript, "今天我们讨论实时听写并立即写入");
+  const duplicate = core.appendTranscriptPart(second.transcript, "今天我们讨论实时听写并立即写入");
+  assert.equal(duplicate.appended, "");
+  assert.equal(duplicate.transcript, second.transcript);
+});
+
 test("replaces an existing queue block idempotently", () => {
   const item = {
     id: "vi-1",
@@ -765,6 +776,8 @@ test("defaults all workflow extensions to safe migration values", () => {
   assert.equal(settings.noteWriteMode, "daily");
   assert.equal(settings.autoCollectTodos, false);
   assert.equal(settings.recordingSource, "microphone");
+  assert.equal(settings.microphoneInputDeviceId, "");
+  assert.equal(settings.microphoneVoiceFilter, true);
   assert.equal(settings.systemAudioInputDeviceId, "");
   assert.equal(settings.speakerCount, 0);
   assert.equal(settings.speakerMax, 4);
@@ -800,4 +813,42 @@ test("migrates default recording source preference", () => {
       .systemAudioInputDeviceId,
     "blackhole-id"
   );
+  assert.equal(
+    core.migrateSettings({ microphoneInputDeviceId: "  builtin-mic-id  " })
+      .microphoneInputDeviceId,
+    "builtin-mic-id"
+  );
+  assert.equal(core.migrateSettings({ microphoneVoiceFilter: false }).microphoneVoiceFilter, false);
+});
+
+test("captures shortcuts from keyboard events and formats display text", () => {
+  assert.equal(
+    core.acceleratorFromKeyboardEvent(
+      { code: "KeyD", key: "∂", ctrlKey: true, altKey: true },
+      "darwin"
+    ),
+    "Control+Alt+D"
+  );
+  assert.equal(
+    core.acceleratorFromKeyboardEvent(
+      { code: "Space", key: " ", metaKey: true, altKey: true },
+      "darwin"
+    ),
+    "Command+Alt+Space"
+  );
+  assert.equal(
+    core.acceleratorFromKeyboardEvent(
+      { code: "KeyD", key: "d", ctrlKey: false, altKey: false, metaKey: false },
+      "darwin"
+    ),
+    ""
+  );
+  assert.equal(core.acceleratorFromKeyboardEvent({ code: "F8", key: "F8" }, "win32"), "F8");
+  assert.equal(core.formatAcceleratorDisplay("Control+Alt+D", "darwin"), "⌃⌥D");
+  assert.equal(
+    core.formatAcceleratorDisplay("CommandOrControl+Alt+Space", "darwin"),
+    "⌥⌘Space"
+  );
+  assert.equal(core.formatAcceleratorDisplay("Control+Alt+D", "win32"), "Ctrl+Alt+D");
+  assert.equal(core.formatAcceleratorDisplay("", "darwin"), "");
 });

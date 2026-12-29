@@ -212,6 +212,8 @@ const BASE_DEFAULT_SETTINGS = Object.freeze({
   speakerCount: 0,
   speakerMax: 4,
   recordingSource: "microphone",
+  microphoneInputDeviceId: "",
+  microphoneVoiceFilter: true,
   systemAudioInputDeviceId: "",
   autoCollectTodos: false,
   todoNotePath: "声笺/待办.md",
@@ -368,6 +370,8 @@ function migrateSettings(saved) {
   settings.speakerMax = clampInteger(Number(settings.speakerMax), 2, 8, 4);
   if (settings.speakerCount > settings.speakerMax) settings.speakerMax = settings.speakerCount;
   settings.recordingSource = normalizeRecordingSource(settings.recordingSource);
+  settings.microphoneInputDeviceId = String(settings.microphoneInputDeviceId || "").trim();
+  settings.microphoneVoiceFilter = settings.microphoneVoiceFilter !== false;
   settings.systemAudioInputDeviceId = String(settings.systemAudioInputDeviceId || "").trim();
   settings.autoCollectTodos = Boolean(settings.autoCollectTodos);
   settings.todoNotePath =
@@ -472,6 +476,104 @@ function clampInteger(value, minimum, maximum, fallback) {
 
 function normalizeRecordingSource(value) {
   return value === "system" || value === "mixed" ? value : "microphone";
+}
+
+const ACCELERATOR_CODE_MAP = {
+  Space: "Space",
+  Enter: "Enter",
+  NumpadEnter: "Enter",
+  Tab: "Tab",
+  Backspace: "Backspace",
+  Delete: "Delete",
+  Escape: "Escape",
+  ArrowUp: "Up",
+  ArrowDown: "Down",
+  ArrowLeft: "Left",
+  ArrowRight: "Right",
+  Home: "Home",
+  End: "End",
+  PageUp: "PageUp",
+  PageDown: "PageDown",
+  Insert: "Insert"
+};
+
+function acceleratorKeyFromCode(code) {
+  const value = String(code || "");
+  if (/^Key[A-Z]$/.test(value)) return value.slice(3);
+  if (/^Digit[0-9]$/.test(value)) return value.slice(5);
+  if (/^F([1-9]|1[0-9]|2[0-4])$/.test(value)) return value;
+  if (ACCELERATOR_CODE_MAP[value]) return ACCELERATOR_CODE_MAP[value];
+  const numpad = /^Numpad([0-9])$/.exec(value);
+  if (numpad) return `num${numpad[1]}`;
+  return "";
+}
+
+function acceleratorFromKeyboardEvent(event, platform = typeof process !== "undefined" ? process.platform : "") {
+  if (!event) return "";
+  const key =
+    acceleratorKeyFromCode(event.code) ||
+    (/^[a-zA-Z0-9]$/.test(String(event.key || "")) ? String(event.key).toUpperCase() : "");
+  if (!key) return "";
+  const modifiers = [];
+  if (event.metaKey) modifiers.push(platform === "darwin" ? "Command" : "Super");
+  if (event.ctrlKey) modifiers.push("Control");
+  if (event.altKey) modifiers.push("Alt");
+  if (event.shiftKey) modifiers.push("Shift");
+  if (!modifiers.length && !/^F\d+$/.test(key)) return "";
+  return [...modifiers, key].join("+");
+}
+
+function formatAcceleratorDisplay(accelerator, platform = typeof process !== "undefined" ? process.platform : "") {
+  const parts = String(accelerator || "")
+    .split("+")
+    .map((part) => part.trim())
+    .filter(Boolean);
+  if (!parts.length) return "";
+  const key = parts.pop();
+  const keyLabel = /^num[0-9]$/i.test(key)
+    ? `Num${key.slice(3)}`
+    : key.length === 1
+      ? key.toUpperCase()
+      : key;
+  const tokens = new Set(parts.map((part) => part.toLowerCase()));
+  if (platform === "darwin") {
+    let symbols = "";
+    if (tokens.has("control") || tokens.has("ctrl")) symbols += "⌃";
+    if (tokens.has("alt") || tokens.has("option")) symbols += "⌥";
+    if (tokens.has("shift")) symbols += "⇧";
+    if (
+      tokens.has("command") ||
+      tokens.has("cmd") ||
+      tokens.has("commandorcontrol") ||
+      tokens.has("cmdorctrl") ||
+      tokens.has("super") ||
+      tokens.has("meta")
+    ) {
+      symbols += "⌘";
+    }
+    return `${symbols}${keyLabel}`;
+  }
+  const labels = [];
+  if (
+    tokens.has("commandorcontrol") ||
+    tokens.has("cmdorctrl") ||
+    tokens.has("control") ||
+    tokens.has("ctrl")
+  ) {
+    labels.push("Ctrl");
+  }
+  if (tokens.has("alt") || tokens.has("option")) labels.push("Alt");
+  if (tokens.has("shift")) labels.push("Shift");
+  if (
+    tokens.has("command") ||
+    tokens.has("cmd") ||
+    tokens.has("super") ||
+    tokens.has("meta")
+  ) {
+    labels.push("Win");
+  }
+  labels.push(keyLabel);
+  return labels.join("+");
 }
 
 function normalizeGlossaryRule(from, to) {
@@ -1177,19 +1279,22 @@ function needsWordSpace(left, right) {
   return /[A-Za-z0-9]$/.test(left) && /^[A-Za-z0-9]/.test(right);
 }
 
+function appendTranscriptPart(previous, nextPart) {
+  const left = normalizeTranscriptText(previous);
+  const right = normalizeTranscriptText(nextPart);
+  if (!right) return { transcript: left, appended: "" };
+  if (!left) return { transcript: right, appended: right };
+  const consumed = findTextOverlap(left, right);
+  const remainder = right.slice(consumed);
+  if (!remainder) return { transcript: left, appended: "" };
+  const appended = `${needsWordSpace(left, remainder) ? " " : ""}${remainder}`;
+  return { transcript: `${left}${appended}`, appended };
+}
+
 function mergeTranscriptParts(parts) {
   let output = "";
   for (const rawPart of Array.isArray(parts) ? parts : []) {
-    const part = normalizeTranscriptText(rawPart);
-    if (!part) continue;
-    if (!output) {
-      output = part;
-      continue;
-    }
-    const consumed = findTextOverlap(output, part);
-    const remainder = part.slice(consumed);
-    if (!remainder) continue;
-    output += needsWordSpace(output, remainder) ? ` ${remainder}` : remainder;
+    output = appendTranscriptPart(output, rawPart).transcript;
   }
   return normalizeTranscriptText(output);
 }
@@ -1766,6 +1871,8 @@ module.exports = {
   providerSignature,
   clampInteger,
   normalizeRecordingSource,
+  acceleratorFromKeyboardEvent,
+  formatAcceleratorDisplay,
   formatDateYmd,
   formatTimeHms,
   formatCompactTime,
@@ -1813,6 +1920,7 @@ module.exports = {
   validateTextAiService,
   validateTextAiSettings,
   segmentRanges,
+  appendTranscriptPart,
   mergeTranscriptParts,
   findTextOverlap,
   statusLabel,

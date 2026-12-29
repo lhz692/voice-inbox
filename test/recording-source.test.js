@@ -29,17 +29,32 @@ const obsidianStub = {
 };
 
 const originalLoad = Module._load;
+const electronStubState = { electron: null, remote: null, windowElectron: null };
 Module._load = function (request, parent, isMain) {
   if (request === "obsidian") return obsidianStub;
+  if (request === "electron") {
+    if (electronStubState.electron) return electronStubState.electron;
+    throw new Error("electron unavailable in test");
+  }
+  if (request === "@electron/remote") {
+    if (electronStubState.remote) return electronStubState.remote;
+    throw new Error("@electron/remote unavailable in test");
+  }
   return originalLoad.call(this, request, parent, isMain);
 };
 
 class FakeTrack {
-  constructor(kind) {
+  constructor(kind, label = "", settings = {}) {
     this.kind = kind;
+    this.label = label;
+    this.settings = { sampleRate: 48000, channelCount: 1, ...settings };
     this.enabled = true;
     this.stopped = false;
     this.listeners = [];
+  }
+
+  getSettings() {
+    return { ...this.settings };
   }
 
   stop() {
@@ -92,6 +107,19 @@ class FakeMediaRecorder {
     (this.listeners[type] ||= []).push(callback);
   }
 
+  emit(type, event = {}) {
+    for (const callback of this.listeners[type] || []) callback(event);
+  }
+
+  emitData(data) {
+    this.emit("dataavailable", { data });
+  }
+
+  emitStop() {
+    this.state = "inactive";
+    this.emit("stop");
+  }
+
   start() {
     this.state = "recording";
   }
@@ -112,9 +140,11 @@ class FakeMediaRecorder {
 class FakeAudioContext {
   static instances = [];
 
-  constructor() {
+  constructor(options = {}) {
+    this.options = options;
     this.state = "running";
     this.closed = false;
+    this.filters = [];
     this.destinationNode = { stream: new FakeStream([new FakeTrack("audio")]) };
     FakeAudioContext.instances.push(this);
   }
@@ -136,6 +166,23 @@ class FakeAudioContext {
     };
   }
 
+  createBiquadFilter() {
+    const filter = {
+      type: "",
+      frequency: { value: 0 },
+      Q: { value: 0 },
+      connected: false,
+      connect() {
+        this.connected = true;
+      },
+      disconnect() {
+        this.connected = false;
+      }
+    };
+    this.filters.push(filter);
+    return filter;
+  }
+
   resume() {
     this.state = "running";
     return Promise.resolve();
@@ -152,6 +199,7 @@ global.MediaStream = FakeStream;
 global.MediaRecorder = FakeMediaRecorder;
 global.window = {
   AudioContext: FakeAudioContext,
+  electron: null,
   setInterval: () => 1,
   clearInterval: () => {},
   setTimeout: () => 1,
@@ -168,6 +216,7 @@ const mediaState = {
   microphoneRequests: 0,
   systemRequests: 0,
   displayRequests: 0,
+  lastMicrophoneAudioConstraints: null,
   failMicrophone: false,
   failSystem: false,
   devices: defaultAudioInputs
@@ -185,6 +234,7 @@ const mediaDevices = {
       return new FakeStream([new FakeTrack("audio")]);
     }
     mediaState.microphoneRequests += 1;
+    mediaState.lastMicrophoneAudioConstraints = constraints.audio || {};
     if (mediaState.failMicrophone) throw new Error("麦克风不可用");
     return new FakeStream([new FakeTrack("audio")]);
   },
@@ -224,9 +274,14 @@ test.beforeEach(() => {
   mediaState.microphoneRequests = 0;
   mediaState.systemRequests = 0;
   mediaState.displayRequests = 0;
+  mediaState.lastMicrophoneAudioConstraints = null;
   mediaState.failMicrophone = false;
   mediaState.failSystem = false;
   mediaState.devices = defaultAudioInputs;
+  electronStubState.electron = null;
+  electronStubState.remote = null;
+  electronStubState.windowElectron = null;
+  global.window.electron = null;
 });
 
 test("switches recording sources without restarting the recorder", async () => {
@@ -238,6 +293,8 @@ test("switches recording sources without restarting the recorder", async () => {
   assert.equal(FakeMediaRecorder.instances.length, 1);
   const recorder = FakeMediaRecorder.instances[0];
   assert.equal(recorder.stream, recording.audioDestination.stream);
+  assert.equal(FakeAudioContext.instances[0].options.sampleRate, 48000);
+  assert.equal(FakeAudioContext.instances[0].options.latencyHint, "playback");
   const microphoneTracks = recording.sourceStreams.get("microphone").getAudioTracks();
 
   await plugin.changeRecordingSource("system");
@@ -348,6 +405,44 @@ test("uses the configured system audio input device", async () => {
   plugin.cleanupRecorder(recording);
 });
 
+test("uses the configured microphone input device", async () => {
+  const plugin = createPlugin({
+    recordingSource: "microphone",
+    microphoneInputDeviceId: "builtin-mic-id"
+  });
+  await plugin.startRecording("已配置麦克风");
+  assert.ok(plugin.recording);
+  assert.equal(plugin.recording.source, "microphone");
+  assert.equal(mediaState.microphoneRequests, 1);
+  assert.equal(mediaState.lastMicrophoneAudioConstraints.deviceId.exact, "builtin-mic-id");
+  assert.equal(mediaState.lastMicrophoneAudioConstraints.echoCancellation, true);
+  plugin.cleanupRecorder(plugin.recording);
+});
+
+test("applies voice-band filtering to microphone recordings", async () => {
+  const plugin = createPlugin({ recordingSource: "microphone" });
+  await plugin.startRecording("语音滤波");
+  const filters = FakeAudioContext.instances[0].filters;
+  assert.equal(filters.length, 3);
+  assert.equal(filters[0].type, "highpass");
+  assert.equal(filters[0].frequency.value, 80);
+  assert.equal(filters[1].type, "lowpass");
+  assert.equal(filters[1].frequency.value, 7800);
+  assert.equal(filters[2].type, "lowpass");
+  assert.equal(filters[2].frequency.value, 7800);
+  plugin.cleanupRecorder(plugin.recording);
+});
+
+test("can disable voice-band filtering for full-band microphone recordings", async () => {
+  const plugin = createPlugin({
+    recordingSource: "microphone",
+    microphoneVoiceFilter: false
+  });
+  await plugin.startRecording("全频麦克风");
+  assert.equal(FakeAudioContext.instances[0].filters.length, 0);
+  plugin.cleanupRecorder(plugin.recording);
+});
+
 test("legacy system audio toggle does not change the default recording source", async () => {
   const plugin = createPlugin({ systemAudioIncludeMicrophone: true });
   assert.equal(plugin.settings.recordingSource, "microphone");
@@ -356,4 +451,111 @@ test("legacy system audio toggle does not change the default recording source", 
   assert.equal(plugin.recording.source, "microphone");
   assert.equal(mediaState.systemRequests, 0);
   plugin.cleanupRecorder(plugin.recording);
+});
+
+test("prefers the remote globalShortcut API over the renderer clipboard API", () => {
+  const remote = {
+    globalShortcut: { register: () => true, unregister: () => {} },
+    clipboard: { writeText: () => {} }
+  };
+  const electron = { clipboard: { writeText: () => {} }, remote };
+  electronStubState.electron = electron;
+  electronStubState.remote = remote;
+  const plugin = createPlugin();
+  assert.equal(plugin.getElectronApi(), remote);
+});
+
+test("registers the dictation global shortcut through the remote API", () => {
+  let registeredAccelerator = "";
+  const remote = {
+    globalShortcut: {
+      register: (accelerator) => {
+        registeredAccelerator = accelerator;
+        return true;
+      },
+      unregister: () => {}
+    },
+    clipboard: { writeText: () => {} }
+  };
+  const electron = { clipboard: {}, remote };
+  electronStubState.electron = electron;
+  electronStubState.remote = remote;
+  const plugin = createPlugin({ dictationGlobalShortcut: "Control+Alt+D" });
+  assert.equal(plugin.registerDictationShortcut(true), true);
+  assert.equal(registeredAccelerator, "Control+Alt+D");
+  assert.ok(notices.some((message) => message.includes("已注册为 Control+Alt+D")));
+  plugin.unregisterDictationShortcut();
+});
+
+test("dictation command starts and stops recording", async () => {
+  const plugin = createPlugin();
+  plugin.usableTranscriptionProviderIds = () => ["test-provider"];
+  await plugin.toggleDictation();
+  assert.ok(plugin.dictation);
+  assert.equal(FakeMediaRecorder.instances.at(-1).state, "recording");
+  assert.ok(notices.some((message) => message.includes("桌面听写已开始")));
+  plugin.stopDictation();
+  assert.equal(plugin.dictation.stopping, true);
+});
+
+test("writes completed dictation segments immediately and keeps them in order", async () => {
+  const plugin = createPlugin({ liveRefreshSeconds: 3 });
+  plugin.usableTranscriptionProviderIds = () => ["test-provider"];
+  let transcriptionCount = 0;
+  plugin.requestTranscriptionWithFallback = async () => {
+    transcriptionCount += 1;
+    return {
+      text:
+        transcriptionCount === 1
+          ? "今天我们讨论实时听写"
+          : "今天我们讨论实时听写并立即写入"
+    };
+  };
+  const delivered = [];
+  plugin.deliverDictationText = async (text, options) => {
+    delivered.push({ text, options });
+  };
+
+  await plugin.toggleDictation();
+  const dictation = plugin.dictation;
+  const firstRecorder = FakeMediaRecorder.instances.at(-1);
+  firstRecorder.emitData(new Blob(["x".repeat(128)], { type: "audio/webm" }));
+  firstRecorder.emitStop();
+  await dictation.transcriptionChain;
+
+  assert.equal(transcriptionCount, 1);
+  assert.deepEqual(delivered.map((entry) => entry.text), ["今天我们讨论实时听写"]);
+  assert.equal(FakeMediaRecorder.instances.length, 2);
+  assert.ok(plugin.dictation, "写入第一段后应继续听取下一段");
+
+  plugin.stopDictation();
+  const lastRecorder = FakeMediaRecorder.instances.at(-1);
+  lastRecorder.emitData(new Blob(["y".repeat(128)], { type: "audio/webm" }));
+  lastRecorder.emitStop();
+  await dictation.finalizePromise;
+
+  assert.equal(transcriptionCount, 2);
+  assert.deepEqual(delivered.map((entry) => entry.text), [
+    "今天我们讨论实时听写",
+    "并立即写入"
+  ]);
+  assert.equal(
+    delivered[1].options.clipboardText,
+    "今天我们讨论实时听写并立即写入"
+  );
+  assert.equal(plugin.dictation, null);
+  assert.ok(firstRecorder.stream.getTracks().every((track) => track.stopped));
+});
+
+test("clipboard-only dictation copies the cumulative transcript", async () => {
+  const plugin = createPlugin({ dictationTarget: "clipboard" });
+  const clipboardWrites = [];
+  plugin.writeSystemClipboard = async (text) => {
+    clipboardWrites.push(text);
+  };
+  await plugin.deliverDictationText("第二段", {
+    preserveLeadingSpace: true,
+    clipboardText: "第一段 第二段"
+  });
+  assert.deepEqual(clipboardWrites, ["第一段 第二段"]);
 });

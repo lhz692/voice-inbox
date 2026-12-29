@@ -947,16 +947,7 @@ class VoiceInboxPlugin extends Plugin {
   onunload() {
     this.unregisterDictationShortcut();
     if (this.dictation) {
-      this.dictation.cancelled = true;
-      try {
-        if (this.dictation.mediaRecorder?.state !== "inactive") {
-          this.dictation.mediaRecorder.stop();
-        }
-      } catch {
-        // Ignore dictation cleanup errors.
-      }
-      for (const track of this.dictation.stream?.getTracks?.() || []) track.stop();
-      this.dictation = null;
+      this.disposeDictation(this.dictation);
     }
     if (this.recording) {
       this.recording.finishAfterStop = true;
@@ -987,18 +978,33 @@ class VoiceInboxPlugin extends Plugin {
   }
 
   getElectronApi() {
+    let electron = null;
+    let remoteModule = null;
     try {
-      const electron = require("electron");
-      if (electron?.globalShortcut || electron?.clipboard) return electron;
-      if (electron?.remote?.globalShortcut || electron?.remote?.clipboard) return electron.remote;
+      electron = require("electron");
     } catch {
-      // Obsidian may run without the legacy Electron remote bridge.
+      electron = null;
     }
     try {
-      return require("@electron/remote");
+      remoteModule = require("@electron/remote");
     } catch {
-      return null;
+      remoteModule = null;
     }
+    const windowElectron = typeof window !== "undefined" ? window.electron : null;
+    const candidates = [
+      electron,
+      electron?.remote,
+      remoteModule,
+      windowElectron,
+      windowElectron?.remote
+    ];
+    for (const candidate of candidates) {
+      if (candidate?.globalShortcut) return candidate;
+    }
+    for (const candidate of candidates) {
+      if (candidate?.clipboard) return candidate;
+    }
+    return null;
   }
 
   unregisterDictationShortcut() {
@@ -1671,7 +1677,9 @@ class VoiceInboxPlugin extends Plugin {
   }
 
   recordingAudioConstraints() {
+    const deviceId = String(this.settings.microphoneInputDeviceId || "").trim();
     return {
+      ...(deviceId ? { deviceId: { exact: deviceId } } : {}),
       echoCancellation: true,
       noiseSuppression: true,
       autoGainControl: true
@@ -1682,13 +1690,69 @@ class VoiceInboxPlugin extends Plugin {
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
       throw new Error("当前环境不支持麦克风录音。");
     }
-    return navigator.mediaDevices.getUserMedia({
-      audio: this.recordingAudioConstraints()
-    });
+    try {
+      return await navigator.mediaDevices.getUserMedia({
+        audio: this.recordingAudioConstraints()
+      });
+    } catch (error) {
+      if (String(this.settings.microphoneInputDeviceId || "").trim()) {
+        throw new Error(
+          `无法打开已配置的麦克风输入设备，请在“设置 → 声笺 → 音频来源与桌面听写”重新选择。${readableError(
+            error
+          )}`
+        );
+      }
+      throw error;
+    }
   }
 
   systemAudioSetupHint() {
-    return "请安装 BlackHole 2ch 等虚拟声卡，在系统“音频 MIDI 设置”中创建包含虚拟声卡与扬声器/耳机的多输出设备，把系统输出切换到该多输出设备，再到“设置 → 声笺 → 音频来源与桌面听写”选择该虚拟输入设备。";
+    return "请安装 BlackHole 2ch 等虚拟声卡，在系统“音频 MIDI 设置”中创建多输出设备：只保留扬声器/耳机和 BlackHole 2ch 两项，把扬声器/耳机放在第一位作为主设备，并勾选 BlackHole 2ch 的“漂移校正”。把系统输出切换到该多输出设备后，再到“设置 → 声笺 → 音频来源与桌面听写”选择该虚拟输入设备。如果录音状态显示的不是“系统声音”或设备不是 BlackHole，实际录到的是麦克风，会带入房间和外放噪声。";
+  }
+
+  recordingAudioContextOptions(streams) {
+    let sampleRate = 0;
+    for (const kind of ["system", "microphone"]) {
+      const track = streams?.get(kind)?.getAudioTracks?.()[0];
+      const rate = Number(track?.getSettings?.().sampleRate);
+      if (Number.isFinite(rate) && rate >= 8000 && rate <= 96000) {
+        sampleRate = Math.round(rate);
+        break;
+      }
+    }
+    const options = { latencyHint: "playback" };
+    if (sampleRate) options.sampleRate = sampleRate;
+    return options;
+  }
+
+  createRecordingAudioContext(AudioContextClass, options) {
+    try {
+      return new AudioContextClass(options);
+    } catch (error) {
+      console.warn("Voice Inbox could not create AudioContext with source sample rate", error);
+      return new AudioContextClass({ latencyHint: "playback" });
+    }
+  }
+
+  async resumeRecordingAudioContext(audioContext) {
+    if (!audioContext || audioContext.state !== "suspended") return;
+    try {
+      await audioContext.resume();
+    } catch (error) {
+      console.warn("Voice Inbox could not resume recording AudioContext", error);
+    }
+  }
+
+  recordingSourceDeviceLabel(recording) {
+    if (!recording?.sourceStreams) return "";
+    const kind =
+      recording.source === "system"
+        ? "system"
+        : recording.source === "microphone"
+          ? "microphone"
+          : "";
+    const stream = kind ? recording.sourceStreams.get(kind) : null;
+    return String(stream?.getAudioTracks?.()[0]?.label || "").trim();
   }
 
   isVirtualAudioInput(device) {
@@ -1760,6 +1824,34 @@ class VoiceInboxPlugin extends Plugin {
     dropdown.setValue(currentValue);
   }
 
+  async refreshMicrophoneDeviceOptions(dropdown, options = {}) {
+    if (!dropdown || !dropdown.selectEl || typeof document === "undefined") return;
+    const devices = await this.listSystemAudioInputDevices({
+      requestPermission: Boolean(options.requestPermission)
+    });
+    const currentValue = String(this.settings.microphoneInputDeviceId || "").trim();
+    const selectEl = dropdown.selectEl;
+    selectEl.replaceChildren();
+    const add = (value, text) => {
+      const option = document.createElement("option");
+      option.value = value;
+      option.textContent = text;
+      selectEl.appendChild(option);
+    };
+    add("", "系统默认输入");
+    for (const device of devices) {
+      add(
+        device.deviceId,
+        `${device.label}${this.isVirtualAudioInput(device) ? "（虚拟声卡）" : ""}`
+      );
+    }
+    if (currentValue && !devices.some((device) => device.deviceId === currentValue)) {
+      add(currentValue, "已保存的设备（当前不可用）");
+    }
+    selectEl.value = currentValue;
+    dropdown.setValue(currentValue);
+  }
+
   async acquireSystemAudioStream() {
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
       throw new Error("当前环境不支持录音。");
@@ -1769,7 +1861,7 @@ class VoiceInboxPlugin extends Plugin {
     if (savedId) {
       device = { deviceId: savedId, label: "已配置的系统声音输入", configured: true };
     } else {
-      const devices = await this.listSystemAudioInputDevices();
+      const devices = await this.listSystemAudioInputDevices({ requestPermission: true });
       device = this.findVirtualAudioInput(devices);
     }
     if (device) {
@@ -1852,10 +1944,29 @@ class VoiceInboxPlugin extends Plugin {
 
   attachRecordingSource(recording, kind, sourceStream) {
     const audioOnlyStream = new MediaStream(sourceStream.getAudioTracks());
-    const node = recording.audioContext.createMediaStreamSource(audioOnlyStream);
-    node.connect(recording.audioDestination);
+    const sourceNode = recording.audioContext.createMediaStreamSource(audioOnlyStream);
+    const chain = [sourceNode];
+    if (kind === "microphone" && this.settings.microphoneVoiceFilter !== false) {
+      const highpass = recording.audioContext.createBiquadFilter();
+      highpass.type = "highpass";
+      highpass.frequency.value = 80;
+      highpass.Q.value = 0.707;
+      const lowpassOne = recording.audioContext.createBiquadFilter();
+      lowpassOne.type = "lowpass";
+      lowpassOne.frequency.value = 7800;
+      lowpassOne.Q.value = 0.707;
+      const lowpassTwo = recording.audioContext.createBiquadFilter();
+      lowpassTwo.type = "lowpass";
+      lowpassTwo.frequency.value = 7800;
+      lowpassTwo.Q.value = 0.707;
+      chain.push(highpass, lowpassOne, lowpassTwo);
+    }
+    for (let index = 0; index < chain.length - 1; index += 1) {
+      chain[index].connect(chain[index + 1]);
+    }
+    chain[chain.length - 1].connect(recording.audioDestination);
     recording.sourceStreams.set(kind, sourceStream);
-    recording.sourceNodes.set(kind, node);
+    recording.sourceNodes.set(kind, chain);
     for (const track of sourceStream.getAudioTracks()) {
       track.addEventListener("ended", () => {
         if (recording.sourceStreams.get(kind) !== sourceStream) return;
@@ -1865,9 +1976,10 @@ class VoiceInboxPlugin extends Plugin {
   }
 
   detachRecordingSource(recording, kind) {
-    const node = recording.sourceNodes.get(kind);
+    const chain = recording.sourceNodes.get(kind);
     recording.sourceNodes.delete(kind);
-    if (node) {
+    for (const node of chain || []) {
+      if (!node) continue;
       try {
         node.disconnect();
       } catch (error) {
@@ -1932,6 +2044,9 @@ class VoiceInboxPlugin extends Plugin {
       this.stopSourceStreams(acquired.values());
       recording.sourceSwitching = false;
       if (this.recording === recording) {
+        recording.sourceWarning = `无法切换为${recordingSourceLabel(nextSource)}，当前仍为${recordingSourceLabel(
+          previousSource
+        )}。${readableError(error)}`;
         new Notice(
           `声笺：无法切换为${recordingSourceLabel(nextSource)}，已保留${recordingSourceLabel(
             previousSource
@@ -1957,6 +2072,9 @@ class VoiceInboxPlugin extends Plugin {
       this.stopSourceStreams(acquired.values());
       recording.sourceSwitching = false;
       if (this.recording === recording) {
+        recording.sourceWarning = `无法切换为${recordingSourceLabel(nextSource)}，当前仍为${recordingSourceLabel(
+          previousSource
+        )}。${readableError(error)}`;
         new Notice(
           `声笺：无法切换为${recordingSourceLabel(nextSource)}，已保留${recordingSourceLabel(
             previousSource
@@ -1969,6 +2087,7 @@ class VoiceInboxPlugin extends Plugin {
     if (!needSystem) this.detachRecordingSource(recording, "system");
     if (!needMicrophone) this.detachRecordingSource(recording, "microphone");
     recording.source = nextSource;
+    recording.sourceWarning = "";
     recording.sourceSwitching = false;
     if (recording.audioContext?.state === "suspended") {
       void recording.audioContext.resume().catch(() => {});
@@ -2001,15 +2120,16 @@ class VoiceInboxPlugin extends Plugin {
     try {
       const AudioContextClass = window.AudioContext || window.webkitAudioContext;
       if (!AudioContextClass) throw new Error("当前环境不支持音频混合。");
-      audioContext = new AudioContextClass();
-      const audioDestination = audioContext.createMediaStreamDestination();
       const acquired = await this.acquireRecordingSourceStreams(requestedSource);
       acquiredStreams = acquired.acquired;
       source = acquired.actualSource;
       sourceWarning = acquired.warning;
-      if (audioContext.state === "suspended") {
-        void audioContext.resume().catch(() => {});
-      }
+      audioContext = this.createRecordingAudioContext(
+        AudioContextClass,
+        this.recordingAudioContextOptions(acquiredStreams)
+      );
+      const audioDestination = audioContext.createMediaStreamDestination();
+      await this.resumeRecordingAudioContext(audioContext);
       const options = { audioBitsPerSecond: this.settings.recordingBitrate };
       if (mimeType) options.mimeType = mimeType;
       const startedAt = new Date();
@@ -2020,6 +2140,7 @@ class VoiceInboxPlugin extends Plugin {
       recording = {
         stream: audioDestination.stream,
         source,
+        sourceWarning,
         audioContext,
         audioDestination,
         sourceStreams: new Map(),
@@ -2463,11 +2584,14 @@ class VoiceInboxPlugin extends Plugin {
       recording.sourceStreams.clear();
     }
     if (recording.sourceNodes) {
-      for (const node of recording.sourceNodes.values()) {
-        try {
-          node.disconnect();
-        } catch (error) {
-          console.warn("Voice Inbox failed to disconnect recording source during cleanup", error);
+      for (const chain of recording.sourceNodes.values()) {
+        for (const node of chain || []) {
+          if (!node) continue;
+          try {
+            node.disconnect();
+          } catch (error) {
+            console.warn("Voice Inbox failed to disconnect recording source during cleanup", error);
+          }
         }
       }
       recording.sourceNodes.clear();
@@ -2895,6 +3019,31 @@ class VoiceInboxPlugin extends Plugin {
     await this.startDictation();
   }
 
+  clearDictationTapTimer(dictation) {
+    if (!dictation?.tapTimerId) return;
+    window.clearTimeout(dictation.tapTimerId);
+    dictation.tapTimerId = 0;
+  }
+
+  disposeDictation(dictation) {
+    if (!dictation) return;
+    dictation.cancelled = true;
+    dictation.stopping = true;
+    this.clearDictationTapTimer(dictation);
+    const tap = dictation.tap;
+    if (tap) {
+      tap.cancelled = true;
+      dictation.tap = null;
+      try {
+        if (tap.mediaRecorder?.state !== "inactive") tap.mediaRecorder.stop();
+      } catch {
+        // Ignore dictation cleanup errors.
+      }
+    }
+    for (const track of dictation.stream?.getTracks?.() || []) track.stop();
+    if (this.dictation === dictation) this.dictation = null;
+  }
+
   async startDictation() {
     if (this.recording) {
       new Notice("声笺：正在录音，无法同时开始桌面听写。");
@@ -2902,6 +3051,11 @@ class VoiceInboxPlugin extends Plugin {
     }
     if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === "undefined") {
       new Notice("声笺：当前环境不支持桌面听写。");
+      return;
+    }
+    const validation = core.validateTranscriptionSettings(this.settings);
+    if (!this.usableTranscriptionProviderIds().length) {
+      new Notice(`声笺：无法开始桌面听写。${validation || "请先配置转写服务。"}`);
       return;
     }
     let stream;
@@ -2912,94 +3066,261 @@ class VoiceInboxPlugin extends Plugin {
       const mimeType = this.chooseRecorderMimeType();
       const options = { audioBitsPerSecond: this.settings.recordingBitrate };
       if (mimeType) options.mimeType = mimeType;
-      const mediaRecorder = new MediaRecorder(stream, options);
+      const startedAt = new Date();
       const dictation = {
         stream,
-        mediaRecorder,
-        mimeType: mimeType || mediaRecorder.mimeType || "audio/webm",
-        chunks: [],
+        recorderOptions: options,
+        mimeType: mimeType || "audio/webm",
+        tap: null,
+        tapTimerId: 0,
+        tapCount: 0,
+        queuedSegments: 0,
+        failedSegments: 0,
+        transcript: "",
+        transcriptionChain: Promise.resolve(),
+        refreshMs: clamp(Number(this.settings.liveRefreshSeconds) || 5, 3, 30) * 1000,
+        sessionId: core.makeRecordingId(startedAt),
+        startedAt,
         stopping: false,
-        cancelled: false
+        cancelled: false,
+        failed: false,
+        finalizePromise: null
       };
-      mediaRecorder.addEventListener("dataavailable", (event) => {
-        if (event.data?.size) dictation.chunks.push(event.data);
-      });
-      mediaRecorder.addEventListener("stop", () => {
-        void this.finishDictation(dictation);
-      });
-      mediaRecorder.addEventListener("error", (event) => {
-        new Notice(`声笺：桌面听写录音失败。${readableError(event.error || new Error("录音错误"))}`);
-        dictation.cancelled = true;
-        for (const track of dictation.stream.getTracks()) track.stop();
-        if (this.dictation === dictation) this.dictation = null;
-        this.refreshViews();
-      });
-      mediaRecorder.start(500);
       this.dictation = dictation;
+      if (!this.startDictationTap(dictation)) return;
       this.refreshViews();
-      new Notice("声笺：桌面听写已开始，再次触发快捷键或命令即可结束。", 4000);
+      const seconds = Math.round(dictation.refreshMs / 1000);
+      new Notice(
+        `声笺：桌面听写已开始，每约 ${seconds} 秒边说边写；再次触发快捷键或命令即可结束。`,
+        4000
+      );
     } catch (error) {
       for (const track of stream?.getTracks?.() || []) track.stop();
       new Notice(`声笺：无法开始桌面听写。${readableError(error)}`);
     }
   }
 
+  startDictationTap(dictation) {
+    if (
+      !dictation ||
+      dictation.cancelled ||
+      dictation.stopping ||
+      this.dictation !== dictation ||
+      dictation.tap
+    ) {
+      return null;
+    }
+    let mediaRecorder;
+    try {
+      mediaRecorder = new MediaRecorder(dictation.stream, dictation.recorderOptions);
+    } catch (error) {
+      this.failDictation(dictation, error);
+      return null;
+    }
+    const tap = {
+      index: dictation.tapCount + 1,
+      mediaRecorder,
+      mimeType: mediaRecorder.mimeType || dictation.mimeType,
+      chunks: []
+    };
+    mediaRecorder.addEventListener("dataavailable", (event) => {
+      if (event.data?.size) tap.chunks.push(event.data);
+    });
+    mediaRecorder.addEventListener("stop", () => {
+      this.handleDictationTapStop(dictation, tap);
+    });
+    mediaRecorder.addEventListener("error", (event) => {
+      if (tap.cancelled || this.dictation !== dictation) return;
+      this.failDictation(dictation, event.error || new Error("录音错误"));
+    });
+    dictation.tapCount = tap.index;
+    dictation.tap = tap;
+    try {
+      mediaRecorder.start(250);
+    } catch (error) {
+      dictation.tap = null;
+      tap.cancelled = true;
+      this.failDictation(dictation, error);
+      return null;
+    }
+    this.scheduleDictationTapRotation(dictation);
+    return tap;
+  }
+
+  scheduleDictationTapRotation(dictation) {
+    this.clearDictationTapTimer(dictation);
+    dictation.tapTimerId = window.setTimeout(() => {
+      dictation.tapTimerId = 0;
+      if (
+        this.dictation !== dictation ||
+        dictation.cancelled ||
+        dictation.stopping ||
+        !dictation.tap
+      ) {
+        return;
+      }
+      const mediaRecorder = dictation.tap.mediaRecorder;
+      if (!mediaRecorder || mediaRecorder.state !== "recording") return;
+      try {
+        mediaRecorder.stop();
+      } catch (error) {
+        this.failDictation(dictation, error);
+      }
+    }, dictation.refreshMs);
+  }
+
+  failDictation(dictation, error) {
+    if (!dictation || dictation.cancelled || this.dictation !== dictation) return;
+    dictation.failed = true;
+    dictation.stopping = true;
+    this.clearDictationTapTimer(dictation);
+    const tap = dictation.tap;
+    if (tap) {
+      tap.cancelled = true;
+      dictation.tap = null;
+      try {
+        if (tap.mediaRecorder?.state !== "inactive") tap.mediaRecorder.stop();
+      } catch {
+        // Ignore recorder cleanup errors.
+      }
+    }
+    if (!dictation.failureNotified) {
+      dictation.failureNotified = true;
+      new Notice(`声笺：桌面听写录音失败。${readableError(error)}`);
+    }
+    void this.finishDictation(dictation);
+  }
+
+  handleDictationTapStop(dictation, tap) {
+    if (tap.cancelled || this.dictation !== dictation) return;
+    if (dictation.tap === tap) dictation.tap = null;
+    this.clearDictationTapTimer(dictation);
+    const blob = new Blob(tap.chunks, { type: tap.mimeType });
+    if (blob.size >= 64) {
+      this.enqueueDictationTranscription(dictation, blob, tap.index, tap.mimeType);
+    }
+    if (dictation.stopping) {
+      void this.finishDictation(dictation);
+      return;
+    }
+    this.startDictationTap(dictation);
+  }
+
+  enqueueDictationTranscription(dictation, blob, index, mimeType) {
+    dictation.queuedSegments += 1;
+    const task = dictation.transcriptionChain.then(() =>
+      this.transcribeDictationSegment(dictation, blob, index, mimeType)
+    );
+    dictation.transcriptionChain = task.catch((error) => {
+      if (!dictation.cancelled) {
+        dictation.failedSegments += 1;
+        if (!dictation.segmentFailureNotified) {
+          dictation.segmentFailureNotified = true;
+          new Notice("声笺：当前听写片段转写失败，后续片段会继续尝试。", 3000);
+        }
+      }
+      console.warn("Voice Inbox dictation segment failed", error);
+    });
+  }
+
+  async transcribeDictationSegment(dictation, blob, index, mimeType) {
+    if (dictation.cancelled) return;
+    const providerIds = this.usableTranscriptionProviderIds();
+    if (!providerIds.length) {
+      const validation = core.validateTranscriptionSettings(this.settings);
+      throw new Error(validation || "未配置可用的转写服务。");
+    }
+    const definitions = providerIds
+      .map((providerId) => core.providerDefinition(providerId))
+      .filter(Boolean);
+    const extension = core.mimeToExtension(mimeType);
+    let sendBlob = blob;
+    let filename = `dictation-${dictation.sessionId}-${String(index).padStart(3, "0")}.${extension}`;
+    if (definitions.some((definition) => definition.forceWav)) {
+      try {
+        const decoded = await decodeAudio(await blob.arrayBuffer());
+        if (Number.isFinite(decoded?.duration) && decoded.duration > 0) {
+          const wav = encodeMonoWav16k(decoded, 0, decoded.duration, 16000);
+          sendBlob = new Blob([wav], { type: "audio/wav" });
+          filename = `dictation-${dictation.sessionId}-${String(index).padStart(3, "0")}.wav`;
+        }
+      } catch (error) {
+        console.warn("Voice Inbox could not decode dictation chunk for WAV provider", error);
+      }
+    }
+    const { text } = await this.requestTranscriptionWithFallback(
+      sendBlob,
+      filename,
+      providerIds,
+      new Set()
+    );
+    if (dictation.cancelled) return;
+    const cleaned = core.mergeTranscriptParts([String(text || "")]);
+    if (!cleaned) return;
+    const corrected = core.applyGlossary(cleaned, this.settings.glossary);
+    const { transcript, appended } = core.appendTranscriptPart(
+      dictation.transcript,
+      corrected
+    );
+    if (!appended) return;
+    dictation.transcript = transcript;
+    await this.deliverDictationText(appended, {
+      preserveLeadingSpace: /^\s/.test(appended),
+      clipboardText: transcript
+    });
+  }
+
   stopDictation() {
     const dictation = this.dictation;
     if (!dictation || dictation.stopping) return;
     dictation.stopping = true;
+    this.clearDictationTapTimer(dictation);
+    this.refreshViews();
+    const tap = dictation.tap;
+    if (!tap) {
+      void this.finishDictation(dictation);
+      return;
+    }
     try {
-      if (dictation.mediaRecorder.state !== "inactive") dictation.mediaRecorder.stop();
+      if (tap.mediaRecorder.state !== "inactive") tap.mediaRecorder.stop();
     } catch (error) {
       console.warn("Voice Inbox failed to stop dictation", error);
+      this.failDictation(dictation, error);
     }
   }
 
   async finishDictation(dictation) {
-    for (const track of dictation.stream.getTracks()) track.stop();
-    if (this.dictation === dictation) this.dictation = null;
-    this.refreshViews();
-    if (dictation.cancelled) return;
-    const blob = new Blob(dictation.chunks, { type: dictation.mimeType });
-    if (blob.size < 64) {
-      new Notice("声笺：听写录音数据为空。");
-      return;
-    }
-    const validation = core.validateTranscriptionSettings(this.settings);
-    const providerIds = this.usableTranscriptionProviderIds();
-    if (!providerIds.length) {
-      new Notice(`声笺：无法转写听写内容。${validation || "请先配置转写服务。"}`);
-      return;
-    }
-    new Notice("声笺：正在转写听写内容…", 3000);
-    try {
-      const definitions = providerIds
-        .map((providerId) => core.providerDefinition(providerId))
-        .filter(Boolean);
-      let sendBlob = blob;
-      let filename = `dictation.${core.mimeToExtension(dictation.mimeType)}`;
-      if (definitions.some((definition) => definition.forceWav)) {
-        const decoded = await decodeAudio(await blob.arrayBuffer());
-        sendBlob = new Blob([encodeMonoWav16k(decoded, 0, decoded.duration, 16000)], {
-          type: "audio/wav"
-        });
-        filename = "dictation.wav";
+    if (dictation.finalizePromise) return dictation.finalizePromise;
+    dictation.finalizePromise = (async () => {
+      this.clearDictationTapTimer(dictation);
+      const tap = dictation.tap;
+      if (tap) {
+        tap.cancelled = true;
+        dictation.tap = null;
+        try {
+          if (tap.mediaRecorder?.state !== "inactive") tap.mediaRecorder.stop();
+        } catch {
+          // Ignore recorder cleanup errors.
+        }
       }
-      const { text } = await this.requestTranscriptionWithFallback(
-        sendBlob,
-        filename,
-        providerIds,
-        new Set()
-      );
-      const transcript = core.applyGlossary(
-        core.mergeTranscriptParts([String(text || "")]),
-        this.settings.glossary
-      );
-      if (!transcript) throw new Error("转写服务返回了空文本。");
-      await this.deliverDictationText(transcript);
-    } catch (error) {
-      new Notice(`声笺：桌面听写失败。${readableError(error)}`);
-    }
+      for (const track of dictation.stream?.getTracks?.() || []) track.stop();
+      if (this.dictation === dictation) this.dictation = null;
+      this.refreshViews();
+      await dictation.transcriptionChain;
+      if (dictation.cancelled) return;
+      if (!dictation.queuedSegments) {
+        new Notice("声笺：听写录音数据为空。");
+      } else if (dictation.failedSegments) {
+        new Notice(
+          `声笺：桌面听写已结束，${dictation.failedSegments} 个片段未能转写${
+            dictation.transcript ? "，其余文字已写入。" : "。"
+          }`
+        );
+      } else if (!dictation.transcript) {
+        new Notice("声笺：未识别到可写入的文字。");
+      }
+    })();
+    return dictation.finalizePromise;
   }
 
   async writeSystemClipboard(text) {
@@ -3051,25 +3372,30 @@ class VoiceInboxPlugin extends Plugin {
     }
   }
 
-  async deliverDictationText(text) {
-    const value = String(text || "").trim();
+  async deliverDictationText(text, options = {}) {
+    const rawValue = String(text || "");
+    const value = rawValue.trim();
     if (!value) return;
+    const insertion =
+      options.preserveLeadingSpace && /^\s/.test(rawValue) ? ` ${value}` : value;
+    const clipboardText = String(options.clipboardText ?? value);
     const target = this.settings.dictationTarget;
     if (target === "editor") {
       const view = this.app.workspace.getActiveViewOfType(MarkdownView);
       if (view?.editor) {
         const before = view.editor.getRange({ line: 0, ch: 0 }, view.editor.getCursor());
-        const prefix = before && !/\s$/.test(before) ? " " : "";
-        view.editor.replaceSelection(`${prefix}${value}`);
+        const prefix =
+          before && !/\s$/.test(before) && !/^\s/.test(insertion) ? " " : "";
+        view.editor.replaceSelection(`${prefix}${insertion}`);
         return;
       }
     }
     try {
-      await this.writeSystemClipboard(value);
+      await this.writeSystemClipboard(target === "clipboard" ? clipboardText : insertion);
     } catch (error) {
       const view = this.app.workspace.getActiveViewOfType(MarkdownView);
       if (view?.editor) {
-        view.editor.replaceSelection(value);
+        view.editor.replaceSelection(insertion);
         return;
       }
       throw error;
@@ -3086,7 +3412,7 @@ class VoiceInboxPlugin extends Plugin {
     if (target === "paste") {
       const view = this.app.workspace.getActiveViewOfType(MarkdownView);
       if (view?.editor) {
-        view.editor.replaceSelection(value);
+        view.editor.replaceSelection(insertion);
         return;
       }
     }
@@ -5163,8 +5489,13 @@ class VoiceInboxView extends ItemView {
       dot.className = `voice-inbox-recording-dot ${recorderState === "paused" ? "is-paused" : ""}`;
       const state = document.createElement("span");
       const sourceLabel = recordingSourceLabel(recording.source);
+      const sourceDeviceLabel = this.plugin.recordingSourceDeviceLabel(recording);
+      const sourceDisplay = sourceDeviceLabel
+        ? `${sourceLabel} · ${sourceDeviceLabel}`
+        : sourceLabel;
       state.textContent =
-        recorderState === "paused" ? `已暂停 · ${sourceLabel}` : `录音中 · ${sourceLabel}`;
+        recorderState === "paused" ? `已暂停 · ${sourceDisplay}` : `录音中 · ${sourceDisplay}`;
+      state.title = state.textContent;
       this.timerEl = document.createElement("strong");
       this.timerEl.className = "voice-inbox-timer";
       this.timerEl.textContent = this.plugin.formatElapsed(this.plugin.recordingElapsedMs());
@@ -5180,6 +5511,12 @@ class VoiceInboxView extends ItemView {
       titleLine.className = "voice-inbox-recording-title";
       titleLine.textContent = recording.displayTitle;
       recorderCard.appendChild(titleLine);
+      if (recording.sourceWarning) {
+        const warning = document.createElement("p");
+        warning.className = "voice-inbox-live-warning";
+        warning.textContent = `注意：${recording.sourceWarning}`;
+        recorderCard.appendChild(warning);
+      }
       const controls = document.createElement("div");
       controls.className = "voice-inbox-controls";
       const sourceSelect = document.createElement("select");
@@ -5261,6 +5598,35 @@ class VoiceInboxView extends ItemView {
       recorderCard.appendChild(label);
       const controls = document.createElement("div");
       controls.className = "voice-inbox-controls";
+      const initialSourceSelect = document.createElement("select");
+      initialSourceSelect.className = "voice-inbox-recording-source-select";
+      initialSourceSelect.setAttribute("aria-label", "初始录音来源");
+      initialSourceSelect.title = "开始录音时使用的来源";
+      for (const [value, text] of [
+        ["microphone", "麦克风"],
+        ["system", "系统声音"],
+        ["mixed", "麦克风 + 系统声音"]
+      ]) {
+        const option = document.createElement("option");
+        option.value = value;
+        option.textContent = text;
+        initialSourceSelect.appendChild(option);
+      }
+      initialSourceSelect.value = core.normalizeRecordingSource(
+        this.plugin.settings.recordingSource
+      );
+      initialSourceSelect.addEventListener("change", () => {
+        this.plugin.settings.recordingSource = core.normalizeRecordingSource(
+          initialSourceSelect.value
+        );
+        void this.plugin.saveState();
+      });
+      const initialSourceField = document.createElement("label");
+      initialSourceField.className = "voice-inbox-recording-source-field";
+      const initialSourceFieldText = document.createElement("span");
+      initialSourceFieldText.textContent = "来源";
+      initialSourceField.append(initialSourceFieldText, initialSourceSelect);
+      controls.appendChild(initialSourceField);
       controls.appendChild(
         createButton(
           "开始录音",
@@ -5300,7 +5666,7 @@ class VoiceInboxView extends ItemView {
       const sourceHint = document.createElement("p");
       sourceHint.className = "voice-inbox-hint";
       sourceHint.textContent =
-        "开始录音后，可在顶部横条或本页随时切换麦克风、系统声音或两者混合；初始来源可在设置中配置。";
+        "开始录音前可先选择来源；录音开始后可在顶部横条或本页随时切换麦克风、系统声音或两者混合。";
       recorderCard.appendChild(sourceHint);
       const hint = document.createElement("p");
       hint.className = "voice-inbox-hint";
@@ -7856,9 +8222,46 @@ class VoiceInboxSettingTab extends PluginSettingTab {
               await this.plugin.saveState();
             })
         );
+      new Setting(containerEl)
+        .setName("麦克风输入设备")
+        .setDesc("仅录音来源包含麦克风时生效，留空使用系统默认输入。若 USB 麦克风录出来有电流声或底噪，可改选 MacBook Air 麦克风等内置输入。")
+        .addDropdown((dropdown) => {
+          const savedId = String(this.plugin.settings.microphoneInputDeviceId || "").trim();
+          dropdown.addOption("", "系统默认输入");
+          if (savedId) dropdown.addOption(savedId, "已保存的设备");
+          dropdown.setValue(savedId);
+          dropdown.onChange(async (value) => {
+            this.plugin.settings.microphoneInputDeviceId = String(value || "").trim();
+            await this.plugin.saveState();
+          });
+          this.microphoneDeviceDropdown = dropdown;
+          void this.plugin.refreshMicrophoneDeviceOptions(dropdown);
+        })
+        .addExtraButton((button) =>
+          button
+            .setIcon("refresh-cw")
+            .setTooltip("重新检测麦克风输入设备（可能需要麦克风权限）")
+            .onClick(async () => {
+              await this.plugin.refreshMicrophoneDeviceOptions(this.microphoneDeviceDropdown, {
+                requestPermission: true
+              });
+              new Notice("声笺：已刷新麦克风输入设备列表。");
+            })
+        );
+      new Setting(containerEl)
+        .setName("过滤麦克风高频电流声")
+        .setDesc("将麦克风限制在通话级语音频宽（约 80 Hz–7.8 kHz），可削弱 USB 麦克风的高频电流声和底噪；系统声音不受影响。关闭后录制全频麦克风音频。")
+        .addToggle((toggle) =>
+          toggle
+            .setValue(this.plugin.settings.microphoneVoiceFilter !== false)
+            .onChange(async (value) => {
+              this.plugin.settings.microphoneVoiceFilter = Boolean(value);
+              await this.plugin.saveState();
+            })
+        );
       containerEl.createEl("p", {
         cls: "setting-item-description",
-        text: "macOS 系统声音设置：安装 BlackHole 2ch 后，打开“音频 MIDI 设置”→ 左下角“+”→“创建多输出设备”，勾选扬声器/耳机和 BlackHole 2ch（主设备选扬声器/耳机，BlackHole 勾选“漂移校正”）；再到“系统设置 → 声音 → 输出”选择该多输出设备。之后在下方选择 BlackHole 2ch，留空则自动检测虚拟声卡。"
+        text: "macOS 系统声音设置：安装 BlackHole 2ch 后，打开“音频 MIDI 设置”→ 左下角“+”→“创建多输出设备”，只勾选扬声器/耳机和 BlackHole 2ch，把扬声器/耳机拖到第一位作为主设备，并勾选 BlackHole 2ch 的“漂移校正”（不要额外加入 USB 声卡等其他输出设备）；再到“系统设置 → 声音 → 输出”选择该多输出设备。之后在下方选择 BlackHole 2ch，留空则自动检测虚拟声卡。录音时请确认状态显示为“系统声音 · BlackHole 2ch”；若显示“麦克风”，实际录到的是麦克风而非系统声音。"
       });
       new Setting(containerEl)
         .setName("系统声音输入设备")
@@ -7926,16 +8329,104 @@ class VoiceInboxSettingTab extends PluginSettingTab {
         );
       new Setting(containerEl)
         .setName("桌面听写全局快捷键")
-        .setDesc("Electron 环境可用时注册全局快捷键；留空可只使用 Obsidian 命令。")
-        .addText((text) =>
-          text
-            .setPlaceholder("CommandOrControl+Alt+Space")
-            .setValue(this.plugin.settings.dictationGlobalShortcut || "")
-            .onChange(async (value) => {
-              this.plugin.settings.dictationGlobalShortcut = value;
-              await this.plugin.saveState();
-            })
-        )
+        .setDesc("点击输入框后直接按下组合键即可设置（按 Backspace 或 Delete 清除）。设置后会立即注册为系统级快捷键，在任意应用中开始或结束桌面听写。")
+        .addText((text) => {
+          const inputEl = text.inputEl;
+          inputEl.readOnly = true;
+          inputEl.autocomplete = "off";
+          inputEl.spellcheck = false;
+          inputEl.classList.add("voice-inbox-hotkey-capture");
+          const idlePlaceholder = "点击后按下组合键";
+          const renderIdle = () => {
+            text.setPlaceholder(idlePlaceholder);
+            text.setValue(
+              core.formatAcceleratorDisplay(this.plugin.settings.dictationGlobalShortcut || "")
+            );
+            inputEl.classList.remove("is-capturing");
+          };
+          renderIdle();
+          let capturing = false;
+          const beginCapture = () => {
+            if (capturing) return;
+            capturing = true;
+            inputEl.classList.add("is-capturing");
+            inputEl.placeholder = "请按下快捷键…";
+            inputEl.value = "";
+          };
+          inputEl.addEventListener("focus", beginCapture);
+          inputEl.addEventListener("click", beginCapture);
+          inputEl.addEventListener("blur", () => {
+            if (!capturing) return;
+            capturing = false;
+            renderIdle();
+          });
+          inputEl.addEventListener(
+            "keydown",
+            (event) => {
+              if (!capturing) return;
+              event.preventDefault();
+              event.stopPropagation();
+              if (
+                ["Control", "Shift", "Alt", "Meta", "AltGraph", "Fn"].includes(event.key)
+              ) {
+                const isMac =
+                  typeof process !== "undefined" && process.platform === "darwin";
+                let preview = "";
+                if (isMac) {
+                  if (event.ctrlKey) preview += "⌃";
+                  if (event.altKey) preview += "⌥";
+                  if (event.shiftKey) preview += "⇧";
+                  if (event.metaKey) preview += "⌘";
+                } else {
+                  if (event.ctrlKey) preview += "Ctrl+";
+                  if (event.altKey) preview += "Alt+";
+                  if (event.shiftKey) preview += "Shift+";
+                  if (event.metaKey) preview += "Win+";
+                }
+                inputEl.value = preview ? `${preview}…` : "";
+                return;
+              }
+              const hasModifier =
+                event.ctrlKey || event.altKey || event.shiftKey || event.metaKey;
+              if (event.key === "Escape" && !hasModifier) {
+                capturing = false;
+                renderIdle();
+                inputEl.blur();
+                return;
+              }
+              if (
+                (event.key === "Backspace" || event.key === "Delete") &&
+                !hasModifier
+              ) {
+                capturing = false;
+                inputEl.blur();
+                void (async () => {
+                  this.plugin.settings.dictationGlobalShortcut = "";
+                  await this.plugin.saveState();
+                  this.plugin.unregisterDictationShortcut();
+                  renderIdle();
+                  new Notice("声笺：已清除桌面听写全局快捷键。");
+                })();
+                return;
+              }
+              const accelerator = core.acceleratorFromKeyboardEvent(event);
+              if (!accelerator) {
+                inputEl.placeholder = "请按住修饰键再按字母、数字或功能键";
+                inputEl.value = "";
+                return;
+              }
+              capturing = false;
+              inputEl.blur();
+              void (async () => {
+                this.plugin.settings.dictationGlobalShortcut = accelerator;
+                await this.plugin.saveState();
+                renderIdle();
+                this.plugin.registerDictationShortcut(true);
+              })();
+            },
+            true
+          );
+        })
         .addButton((button) =>
           button.setButtonText("注册快捷键").onClick(() => {
             this.plugin.registerDictationShortcut(true);
@@ -7958,7 +8449,7 @@ class VoiceInboxSettingTab extends PluginSettingTab {
       );
     new Setting(containerEl)
       .setName("实时文字刷新间隔")
-      .setDesc("每隔几秒追加刷新一次实时文字，可设置 3–30 秒。间隔越短越实时，但请求次数和费用越高。")
+      .setDesc("每隔几秒追加刷新一次实时文字，桌面听写也使用该间隔边说边写，可设置 3–30 秒。间隔越短越实时，但请求次数和费用越高。")
       .addSlider((slider) =>
         slider
           .setLimits(3, 30, 1)
